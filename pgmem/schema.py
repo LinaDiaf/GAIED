@@ -16,6 +16,10 @@ the analysis agent): observation (what was seen), hypothesis (what is supposed),
 verdict (supported, contradicted, inconclusive) is computed by code from the evidence and kept apart
 (pgmem/verification.py). An entry is never rewritten: a duplicate is merged into it by appending its Flowcept
 references, and the merge is written in its history.
+
+Each kind of entry lives in its own topic (pgmem/topics.py: results, failures, attempts, diagnoses, claims,
+procedures), physically separate in Redis and written by one producer; an entry's id names its topic
+(m2:failures:3fa2...), so that it is found without searching the layer.
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .domain import DOMAIN
+from .topics import TOPIC_OF_KIND
 
 CATEGORIES = ("M1", "M2", "M3", "M4")
 KINDS = {"M1": ("result",), "M2": ("attempt", "failure", "diagnosis"), "M3": ("knowledge",), "M4": ("procedure",)}
@@ -79,8 +84,12 @@ class Entry:
     def __post_init__(self) -> None:
         if self.category not in CATEGORIES or self.kind not in KINDS[self.category]:
             raise ValueError(f"unknown entry type {self.category}/{self.kind}")
-        self.id = self.id or new_id(self.category)
+        self.id = self.id or f"{self.category.lower()}:{TOPIC_OF_KIND[self.kind]}:{uuid.uuid4().hex[:12]}"
         self.created_at = self.created_at or now()
+
+    @property
+    def topic(self) -> str:
+        return TOPIC_OF_KIND[self.kind]
 
     def to_dict(self) -> dict:
         return asdict(self)

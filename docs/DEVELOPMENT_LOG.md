@@ -58,3 +58,14 @@ repeated-proposal guidance no longer repeats molecules or shows an empty part. P
 pending the author's decision: amide as the phase-2 motif, 5 iterations in every scenario, the best-IE metric
 restricted to molecules with at least two heavy atoms and no radical.
 
+
+## pgmem v4: topics (after the review of v3)
+
+Remark of the review: the layers mixed information of different legitimacy (M2 held a failure observed by the code,
+an agent's account of an iteration and the analysis agent's interpretation; M3 held LLM statements next to
+observations), and the separation was only a field of the entry, in one keyspace with one event stream. The four
+layers are kept; each kind of information is now a topic with its own keys and stream, written by one producer only
+(`pgmem/topics.py`), checked in code and enforced by Redis ACL users (`pgmem/acl.py`). Facts are written once
+(merges recorded beside them); a delivery no longer rewrites the guidance; the analysis agent subscribes to four
+topics instead of filtering one stream. The rules, prompts and evaluation are unchanged; memories of v3 are not
+read by v4 (new namespaces).

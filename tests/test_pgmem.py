@@ -83,8 +83,8 @@ def conclude(c, items=None, proposals=None):
 # --------------------------------------------------------------------------------------------- memory
 def test_m1_duplicates_are_merged_by_appending_references():
     cfg, s, _ = setup()
-    a = s.add(result("CCO", "ionization_energy", 12.3, "eV", OK, "a1", ProvRef(task_id="t1")))
-    b = s.add(result("CCO", "ionization_energy", 12.3, "eV", OK, "a2", ProvRef(task_id="t2")))
+    a = s.publish(result("CCO", "ionization_energy", 12.3, "eV", OK, "a1", ProvRef(task_id="t1")), "agent")
+    b = s.publish(result("CCO", "ionization_energy", 12.3, "eV", OK, "a2", ProvRef(task_id="t2")), "agent")
     assert a[0] == b[0] and b[1] is True
     e = s.get(a[0])
     assert [r["task_id"] for r in e.prov_refs] == ["t1", "t2"] and e.history[0]["change"] == "merged duplicate"
@@ -229,7 +229,7 @@ def test_context_completes_entries_with_their_neighbors_and_logs_ranks():
     ctx = client(s, cfg, "OCC#N#a2").context("plan", "Try nitriles such as OCC#N")
     assert "Procedures that apply now (M4)" in ctx and "derived from 2 failure(s)" in ctx
     assert "proposed explanation" in ctx and "Guidance from the analysis agent" in ctx
-    ev = [json.loads(f["payload"]) for _, f in s.r.xrange(s._k("events")) if f["event"] == "context"][-1]
+    ev = [json.loads(f["payload"]) for _, f in s.events(("activity",)) if f["event"] == "context"][-1]
     assert ev["ranks"] and ev["entries"]["M4"]
 
 
@@ -237,7 +237,7 @@ def test_on_demand_answer_is_logged_with_the_molecule_asked_about():
     cfg, s, _, a1 = nitrile_memory()
     text = client(s, cfg, "CCO#a2").answer("Have similar molecules failed?", "OCC#N")
     assert "failed (scf_not_converged)" in text and "Flowcept task" in text
-    ev = [json.loads(f["payload"]) for _, f in s.r.xrange(s._k("events")) if f["event"] == "memory_query"][-1]
+    ev = [json.loads(f["payload"]) for _, f in s.events(("activity",)) if f["event"] == "memory_query"][-1]
     assert ev["molecules"] == ["N#CCO"] and ev["entries"]["M2"]
 
 
@@ -313,11 +313,11 @@ def unreliable_chain(depth=3):
         fail(a1, m)
     drain(an)
     proc = s.all("M4")[0]
-    k, _ = s.add(knowledge("Nitriles do not converge with xTB", "observation", "a1"))
+    k, _ = s.publish(knowledge("Nitriles do not converge with xTB", "observation", "a1"), "agent")
     s.link(proc.id, k, "JUSTIFIED_BY", "analysis-agent", "llm")
     a1.record_result("OCC#N", 7.0, {**COND, "converged": False, "opt_steps": 3}, "t9", "w1", "c1")
     s.link(k, s.by_key("M1", "N#CCO")[0].id, "SUPPORTED_BY", "a1", "llm")
-    r2, _ = s.add(result("CCCN", "ionization_energy", 8.0, "eV", OK, "a1", ProvRef(task_id="t10")))
+    r2, _ = s.publish(result("CCCN", "ionization_energy", 8.0, "eV", OK, "a1", ProvRef(task_id="t10")), "agent")
     s.link(k, r2, "CONTRADICTED_BY", "verification")
     drain(an)
     return s, k, proc
@@ -329,7 +329,7 @@ def test_an_unreliable_result_reaches_what_rests_on_it_through_the_graph():
     affected = {a["node"]: a for a in d.data["context"]["affected"]}
     assert affected[k]["depth"] == 1 and affected[proc.id]["depth"] == 2
     assert affected[proc.id]["via"] == ["SUPPORTED_BY", "JUSTIFIED_BY"]
-    g = [g for g in s.all_guidance() if "unreliable" in g.message][0]
+    g = [g for g in s.all_guidance() if g.message.startswith("The result") and "unreliable" in g.message][0]
     assert "directly" in g.message and "indirectly" in g.message
     assert "WARNING, unreliable" in retrieval.describe(s, s.by_key("M1", "N#CCO")[0])
 
@@ -379,8 +379,8 @@ def test_a_contradicted_statement_is_flagged_rechecked_and_its_procedures_named(
     drain(an)
     kid = s.all("M3")[0].id
     assert s.get_verification(kid)["verdict"] == "inconclusive"
-    p, _ = s.add(__import__("pgmem.schema", fromlist=["procedure"]).procedure(
-        "Prefer alcohols", "t", "p", "a", "e", "l", "analysis-agent", "x|*", "x", None))
+    p, _ = s.publish(__import__("pgmem.schema", fromlist=["procedure"]).procedure(
+        "Prefer alcohols", "t", "p", "a", "e", "l", "analysis-agent", "x|*", "x", None), "analyzer")
     s.link(p, kid, "JUSTIFIED_BY", "analysis-agent", "llm")
     a1.record_result("CCCO", 8.0, OK, "t2", "w1", "c1")
     drain(an)
@@ -415,7 +415,7 @@ def test_guidance_is_judged_once_on_the_next_proposals_and_their_outcome():
 def test_a_procedure_that_stops_working_is_diagnosed_and_its_justification_named():
     cfg, s, an, a1 = nitrile_memory()
     proc = s.all("M4")[0]
-    k, _ = s.add(knowledge("Nitriles fail with xTB", "observation", "a1"))
+    k, _ = s.publish(knowledge("Nitriles fail with xTB", "observation", "a1"), "agent")
     s.link(proc.id, k, "JUSTIFIED_BY", "analysis-agent", "llm")
     for name, nxt, refail in (("CCN#a2", "CCO", None), ("CCS#a3", "CCCO", "CCC(F)(F)F")):
         c = client(s, cfg, name)                 # the procedure is given to each agent that meets the pattern

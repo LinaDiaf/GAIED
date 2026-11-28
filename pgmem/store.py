@@ -1,46 +1,71 @@
 """
-The shared persistent memory in Redis (already part of GAIED's deployment). One keyspace per namespace,
-`pgmem:{namespace}:...`; the four categories are a field of the entry and an index, not separate databases.
+The shared persistent memory in Redis (already part of GAIED's deployment), one keyspace per namespace,
+`pgmem:{namespace}:...`. Each kind of information is a topic with its own keys and its own stream, written by one
+producer (pgmem/topics.py):
 
-  e:{id}             an entry (JSON)
-  cat:{C}            sorted set of the ids of category C, by creation time
-  key:{C}:{key}      ids of category C with that exact key (molecule, agent, rule key)
-  edge:..., out:..., in:..., edgekey, edges, entities      the graph of relations (pgmem/graph.py)
-  verification       verdicts of statements and diagnoses, by entry id (pgmem/verification.py)
-  emb                embeddings of entries, by entry id (semantic retrieval)
-  g:{id}, gq         guidance and its index; gseen:{agent}: guidance already delivered to that agent
-  goal               the campaign goal, for the analysis agent (string, pgmem/goal.py)
-  events             stream of memory events, read by the analysis agent (consumer group, acknowledged)
+  results:, failures:, attempts:, claims:      written by the scientific agents' code
+  diagnoses:, procedures:, guidance:, verdicts: written by the analysis agent
+  campaign:goal                                 written by a human (or, without ACL, the first process started)
+  activity:                                     the agents' activity: guidance deliveries, reuse, waits, retrievals
+  graph:, cache:emb, lock:, compute:            shared structure: relations, embeddings, locks
+  analyzer:                                     the analysis agent's own state
+
+An entry topic keeps, for each entry: {topic}:e:{id} (written once), {topic}:merges:{id} (duplicates merged into
+it), {topic}:index, {topic}:key:{key}, and {topic}:log, the stream of its writes. The layers M1-M4 stay the
+vocabulary of the memory: reading a layer reads its topics (M2 = failures + attempts + diagnoses); a reader that
+needs one kind reads its topic only.
 """
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import contextmanager
+
 import redis
 
 from .domain import DOMAIN
 from .graph import GraphStore, node_type
 from .schema import CATEGORIES, Entry, Guidance, molecule_node, motif_node, now
+from .topics import ENTRY_TOPICS, EVENT_TOPIC, TOPICS, topic_of_id, topics_of
+
+log = logging.getLogger("pgmem.store")
 
 
 def normalize(text: str) -> str:
     return " ".join((text or "").lower().split()).strip(" .")
 
 
+def stream_order(msg_id: str) -> tuple[int, int]:
+    ms, _, seq = msg_id.partition("-")
+    return int(ms), int(seq or 0)
 
 
 class MemoryStore:
     def __init__(self, client: redis.Redis, namespace: str = "default") -> None:
         self.r = client
         self.ns = f"pgmem:{namespace}"
-        self.graph = GraphStore(client, self.ns, self.exists)
+        self.graph = GraphStore(client, self._k("graph"), self.exists)
 
     @classmethod
-    def connect(cls, host: str = "localhost", port: int = 6379, namespace: str = "default") -> "MemoryStore":
-        return cls(redis.Redis(host=host, port=port, decode_responses=True), namespace)
+    def connect(cls, host: str = "localhost", port: int = 6379, namespace: str = "default",
+                username: str | None = None, password: str | None = None) -> "MemoryStore":
+        """A store on its own connection; username and password select an ACL user (pgmem/acl.py)."""
+        return cls(redis.Redis(host=host, port=port, username=username or None, password=password or None,
+                               decode_responses=True), namespace)
 
     def _k(self, *parts: str) -> str:
         return ":".join([self.ns, *parts])
+
+    def log_key(self, topic: str) -> str:
+        """The stream of a topic (its writes, in order)."""
+        if topic not in TOPICS:
+            raise ValueError(f"unknown topic {topic}")
+        return self._k(topic, "log")
+
+    @staticmethod
+    def _check(topic: str, producer: str) -> None:
+        if TOPICS[topic].producer != producer:
+            raise PermissionError(f"{producer} cannot write the {topic} topic (producer: {TOPICS[topic].producer})")
 
     @contextmanager
     def _lock(self, name: str):
@@ -54,19 +79,26 @@ class MemoryStore:
             except redis.exceptions.LockError:
                 pass
 
-    # ------------------------------------------------------------------ goal
+    # ------------------------------------------------------------------ campaign (human)
     def set_goal(self, goal: str) -> None:
-        """The campaign goal (one per namespace), written only if absent: the first process that starts, or a human
-        before the campaign (python -m pgmem.goal set), decides it."""
-        if goal:
-            self.r.setnx(self._k("goal"), goal)
+        """The campaign goal (one per namespace), written only if absent: a human before the campaign (python -m
+        pgmem.goal set), or else the first process that starts. With ACL users, only the human can write it: the
+        processes then only read it."""
+        if not goal:
+            return
+        try:
+            self.r.setnx(self._k("campaign", "goal"), goal)
+        except redis.exceptions.NoPermissionError:
+            if not self.goal():
+                log.warning("no campaign goal in the memory, and this process may not write it: set it with "
+                            "python -m pgmem.goal set")
 
     def update_goal(self, goal: str) -> None:
         """A human edit of the goal (before the campaign: the goal is fixed for a campaign)."""
-        self.r.set(self._k("goal"), goal)
+        self.r.set(self._k("campaign", "goal"), goal)
 
     def goal(self) -> str:
-        return self.r.get(self._k("goal")) or ""
+        return self.r.get(self._k("campaign", "goal")) or ""
 
     def goal_text(self) -> str:
         """The goal as a line for the analysis agent's prompts ("" if none is recorded)."""
@@ -76,9 +108,10 @@ class MemoryStore:
     def exists(self, node: str) -> bool:
         t = node_type(node)
         if t in ("m1", "m2", "m3", "m4"):
-            return bool(self.r.exists(self._k("e", node)))
+            topic = topic_of_id(node)
+            return bool(topic and self.r.exists(self._k(topic, "e", node)))
         if t == "g":
-            return bool(self.r.exists(self._k("g", node)))
+            return bool(self.r.exists(self._k("guidance", "e", node)))
         return self.graph.is_entity(node)
 
     def molecule(self, smiles: str) -> str:
@@ -101,35 +134,41 @@ class MemoryStore:
         return self.graph.add(source, target, relation, by, origin, **props)
 
     # ------------------------------------------------------------------ entries
-    def _save(self, e: Entry) -> None:
-        pipe = self.r.pipeline()
-        pipe.set(self._k("e", e.id), json.dumps(e.to_dict()))
-        pipe.zadd(self._k("cat", e.category), {e.id: e.created_at})
-        if e.key:
-            pipe.sadd(self._k("key", e.category, e.key), e.id)
-        pipe.execute()
-
-    def add(self, e: Entry) -> tuple[str, bool]:
-        """Admit an entry; returns (id, merged). A duplicate is merged into the existing entry: its Flowcept
-        references are appended and the merge is written in the history; nothing else of the entry changes."""
-        with self._lock(f"{e.category}:{e.key or normalize(e.text)[:80]}"):
+    def publish(self, e: Entry, producer: str, announce: bool = True) -> tuple[str, bool]:
+        """Write an entry in its topic; returns (id, merged). Only the topic's producer may write it. A duplicate
+        is not written: it is merged into the existing entry (its new Flowcept references are recorded with the
+        merge, the entry itself is never rewritten). With `announce`, a message on the topic's stream in the same
+        transaction; without, the producer announces the entry itself (emit) once it has linked it, so that a
+        subscriber reads the entry with its relations."""
+        topic = e.topic
+        self._check(topic, producer)
+        with self._lock(f"{topic}:{e.key or normalize(e.text)[:80]}"):
             same = self._duplicate_of(e)
+            pipe = self.r.pipeline()                     # MULTI/EXEC: the entry and its message, or nothing
             if same is not None:
                 added = [p for p in e.prov_refs if p not in same.prov_refs]
-                same.prov_refs.extend(added)
-                same.history.append({"t": now(), "by": e.author, "change": "merged duplicate",
-                                     "prov_refs_added": added})
-                self._save(same)
-                return same.id, True
-            self._save(e)
-        return e.id, False
+                pipe.rpush(self._k(topic, "merges", same.id), json.dumps(
+                    {"t": now(), "by": e.author, "change": "merged duplicate", "prov_refs_added": added}))
+                eid, merged = same.id, True
+            else:
+                pipe.set(self._k(topic, "e", e.id), json.dumps(e.to_dict()), nx=True)
+                pipe.zadd(self._k(topic, "index"), {e.id: e.created_at})
+                if e.key:
+                    pipe.sadd(self._k(topic, "key", e.key), e.id)
+                eid, merged = e.id, False
+            if announce:
+                payload = {"entry": eid, "agent": e.author, "key": e.key, "merged": merged}
+                pipe.xadd(self.log_key(topic), {"event": e.kind, "payload": json.dumps(payload, default=str),
+                                                "t": str(now())})
+            pipe.execute()
+        return eid, merged
 
     def _duplicate_of(self, e: Entry) -> Entry | None:
         """M1: same molecule, quantity, value and conditions (a repeated measurement). M3: the same statement.
         M4: the same key (one procedure per failure class and motif). M2: never (each experience happened once)."""
         if e.category == "M2":
             return None
-        cands = self.by_key(e.category, e.key) if e.key else self.recent(e.category, limit=500)
+        cands = self.by_key(e.topic, e.key) if e.key else self.recent(e.topic, limit=500)
         for c in cands:
             if e.category == "M1":
                 if all(c.data.get(k) == e.data.get(k) for k in ("quantity", "value", "conditions")):
@@ -138,23 +177,53 @@ class MemoryStore:
                 return c
         return None
 
+    def _load(self, topic: str, ids: list[str]) -> list[Entry]:
+        """Entries of one topic with their merges, in the order of `ids` (missing ones skipped)."""
+        if not ids:
+            return []
+        pipe = self.r.pipeline(transaction=False)
+        for i in ids:
+            pipe.get(self._k(topic, "e", i))
+            pipe.lrange(self._k(topic, "merges", i), 0, -1)
+        raw = pipe.execute()
+        out = []
+        for body, merges in zip(raw[::2], raw[1::2]):
+            if not body:
+                continue
+            e = Entry.from_dict(json.loads(body))
+            for m in map(json.loads, merges):
+                e.prov_refs.extend(m.get("prov_refs_added", []))
+                e.history.append(m)
+            out.append(e)
+        return out
+
     def get(self, entry_id: str) -> Entry | None:
-        raw = self.r.get(self._k("e", entry_id))
-        return Entry.from_dict(json.loads(raw)) if raw else None
+        topic = topic_of_id(entry_id or "")
+        got = self._load(topic, [entry_id]) if topic else []
+        return got[0] if got else None
 
-    def by_key(self, category: str, key: str) -> list[Entry]:
-        ids = self.r.smembers(self._k("key", category, key))
-        return sorted((e for e in (self.get(i) for i in ids) if e), key=lambda e: -e.created_at)
+    def by_key(self, selector: str, key: str, kinds: tuple | None = None) -> list[Entry]:
+        """Entries of a layer (M1-M4) or a topic with that exact key, newest first."""
+        out = []
+        for t in topics_of(selector, kinds):
+            out += self._load(t, list(self.r.smembers(self._k(t, "key", key))))
+        return sorted(out, key=lambda e: -e.created_at)
 
-    def recent(self, category: str, limit: int = 50) -> list[Entry]:
-        ids = self.r.zrevrange(self._k("cat", category), 0, max(0, limit - 1))
-        return [e for e in (self.get(i) for i in ids) if e]
+    def recent(self, selector: str, limit: int = 50, kinds: tuple | None = None) -> list[Entry]:
+        out = []
+        for t in topics_of(selector, kinds):
+            out += self._load(t, self.r.zrevrange(self._k(t, "index"), 0, max(0, limit - 1)))
+        return sorted(out, key=lambda e: -e.created_at)[:limit]
 
-    def all(self, category: str) -> list[Entry]:
-        return [e for e in (self.get(i) for i in self.r.zrange(self._k("cat", category), 0, -1)) if e]
+    def all(self, selector: str, kinds: tuple | None = None) -> list[Entry]:
+        """Entries of a layer or a topic, oldest first."""
+        out = []
+        for t in topics_of(selector, kinds):
+            out += self._load(t, self.r.zrange(self._k(t, "index"), 0, -1))
+        return sorted(out, key=lambda e: e.created_at)
 
-    def count(self, category: str) -> int:
-        return int(self.r.zcard(self._k("cat", category)))
+    def count(self, selector: str) -> int:
+        return sum(int(self.r.zcard(self._k(t, "index"))) for t in topics_of(selector))
 
     def molecules_of(self, entry_id: str) -> list[str]:
         """Canonical SMILES of the molecules an entry is ABOUT."""
@@ -163,54 +232,97 @@ class MemoryStore:
     def motifs_of(self, entry_id: str) -> list[str]:
         return [e["target"][6:] for e in self.graph.outgoing(entry_id, ["ABOUT"]) if e["target"].startswith("motif:")]
 
-    # ------------------------------------------------------------------ verdicts (pgmem/verification.py)
+    # ------------------------------------------------------------------ verdicts (analysis agent, verification.py)
     def get_verification(self, entry_id: str) -> dict | None:
-        raw = self.r.hget(self._k("verification"), entry_id)
+        raw = self.r.hget(self._k("verdicts", "records"), entry_id)
         return json.loads(raw) if raw else None
 
-    def set_verification(self, entry_id: str, record: dict) -> None:
-        self.r.hset(self._k("verification"), entry_id, json.dumps(record, default=str))
+    def set_verification(self, entry_id: str, record: dict, producer: str) -> None:
+        self._check("verdicts", producer)
+        self.r.hset(self._k("verdicts", "records"), entry_id, json.dumps(record, default=str))
 
     def all_verifications(self) -> dict[str, dict]:
-        return {k: json.loads(v) for k, v in self.r.hgetall(self._k("verification")).items()}
+        return {k: json.loads(v) for k, v in self.r.hgetall(self._k("verdicts", "records")).items()}
 
-    # ------------------------------------------------------------------ events (input of the analysis agent)
-    def emit(self, event: str, payload: dict) -> str:
-        return self.r.xadd(self._k("events"), {"event": event, "payload": json.dumps(payload), "t": str(now())})
+    # ------------------------------------------------------------------ messages that are not entries
+    def emit(self, event: str, payload: dict, producer: str) -> str:
+        """A message on the stream of the topic that carries this event (pgmem/topics.py, EVENT_TOPIC): an entry
+        announced by its producer, proposals on attempts, the agents' activity (reuse, waits, retrievals) on
+        activity."""
+        topic = EVENT_TOPIC[event]
+        self._check(topic, producer)
+        return self.r.xadd(self.log_key(topic),
+                           {"event": event, "payload": json.dumps(payload, default=str), "t": str(now())})
 
-    # ------------------------------------------------------------------ guidance
-    def add_guidance(self, g: Guidance) -> str:
+    def events(self, topics: tuple | None = None) -> list[tuple[str, dict]]:
+        """The messages of the given topics' streams (all by default), merged in time order: (id, fields)."""
+        out = []
+        for t in topics or tuple(TOPICS):
+            out += [(i, {**f, "topic": t}) for i, f in self.r.xrange(self.log_key(t))]
+        return sorted(out, key=lambda m: stream_order(m[0]))
+
+    # ------------------------------------------------------------------ guidance (analysis agent)
+    def add_guidance(self, g: Guidance, producer: str) -> str:
+        self._check("guidance", producer)
         pipe = self.r.pipeline()
-        pipe.set(self._k("g", g.id), json.dumps(g.to_dict()))
-        pipe.zadd(self._k("gq"), {g.id: g.created_at})
+        pipe.set(self._k("guidance", "e", g.id), json.dumps(g.to_dict()), nx=True)
+        pipe.zadd(self._k("guidance", "index"), {g.id: g.created_at})
+        pipe.xadd(self.log_key("guidance"), {"event": "guidance", "t": str(now()), "payload": json.dumps(
+            {"guidance": g.id, "target": g.target, "problem_type": g.problem_type})})
         pipe.execute()
         return g.id
 
+    def _guidance(self, ids: list[str]) -> list[Guidance]:
+        """Guidance with its delivery log, which the agents keep in their activity topic."""
+        if not ids:
+            return []
+        pipe = self.r.pipeline(transaction=False)
+        for i in ids:
+            pipe.get(self._k("guidance", "e", i))
+            pipe.lrange(self._k("activity", "delivered", i), 0, -1)
+        raw = pipe.execute()
+        out = []
+        for body, deliveries in zip(raw[::2], raw[1::2]):
+            if body:
+                g = Guidance.from_dict(json.loads(body))
+                g.delivered = [json.loads(d) for d in deliveries]
+                out.append(g)
+        return out
+
     def get_guidance(self, gid: str) -> Guidance | None:
-        raw = self.r.get(self._k("g", gid))
-        return Guidance.from_dict(json.loads(raw)) if raw else None
+        got = self._guidance([gid])
+        return got[0] if got else None
 
     def all_guidance(self) -> list[Guidance]:
-        return [g for g in (self.get_guidance(i) for i in self.r.zrange(self._k("gq"), 0, -1)) if g]
+        return self._guidance(self.r.zrange(self._k("guidance", "index"), 0, -1))
 
     def pending_guidance(self, agent: str) -> list[Guidance]:
-        seen = self.r.smembers(self._k("gseen", agent))
+        seen = self.r.smembers(self._k("activity", "seen", agent))
         return [g for g in self.all_guidance() if g.id not in seen and g.target in ("*", agent)]
 
     def mark_delivered(self, gid: str, agent: str, node: str) -> None:
-        with self._lock(f"g:{gid}"):
-            g = self.get_guidance(gid)
-            if g is None:
-                return
-            g.delivered.append({"agent": agent, "node": node, "t": now()})
-            self.r.set(self._k("g", gid), json.dumps(g.to_dict()))
-        self.r.sadd(self._k("gseen", agent), gid)
-        self.emit("guidance_delivered", {"guidance": gid, "agent": agent, "node": node})
+        """The delivery of guidance to an agent: written by the agent, in its activity (the guidance itself, written
+        by the analysis agent, is not changed)."""
+        if not self.r.exists(self._k("guidance", "e", gid)):
+            return
+        d = {"agent": agent, "node": node, "t": now()}
+        pipe = self.r.pipeline()
+        pipe.rpush(self._k("activity", "delivered", gid), json.dumps(d))
+        pipe.sadd(self._k("activity", "seen", agent), gid)
+        pipe.execute()
+        self.emit("guidance_delivered", {"guidance": gid, "agent": agent, "node": node}, "agent")
 
     # ------------------------------------------------------------------ maintenance
+    def topic_sizes(self) -> dict[str, int]:
+        sizes = {t: self.count(t) for t in ENTRY_TOPICS}
+        sizes["guidance"] = int(self.r.zcard(self._k("guidance", "index")))
+        sizes["verdicts"] = int(self.r.hlen(self._k("verdicts", "records")))
+        return sizes
+
     def export(self) -> dict:
         return {"namespace": self.ns,
                 "goal": self.goal(),
+                "topics": self.topic_sizes(),
                 "entries": {c: [e.to_dict() for e in self.all(c)] for c in CATEGORIES},
                 "edges": self.graph.all(),
                 "guidance": [g.to_dict() for g in self.all_guidance()],
@@ -220,4 +332,3 @@ class MemoryStore:
     def reset(self) -> int:
         keys = list(self.r.scan_iter(f"{self.ns}:*"))
         return self.r.delete(*keys) if keys else 0
-

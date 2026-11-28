@@ -61,9 +61,12 @@ def from_env(agent_name: str) -> "MemoryClient | None":
     cfg = Config.from_env()
     if not cfg.enabled:
         return None
-    store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace)
+    store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace, cfg.redis_user, cfg.redis_password)
     store.set_goal(cfg.goal)
     return MemoryClient(store, cfg, agent_name)
+
+
+PRODUCER = "agent"       # what the agents write: results, failures, attempts, claims, activity (pgmem/topics.py)
 
 
 class MemoryClient:
@@ -85,11 +88,11 @@ class MemoryClient:
     # ------------------------------------------------------------------ experiment selection
     def explored(self) -> str:
         """Team-wide list of measured (and, with the structured memory, failed) molecules, for tool calling."""
-        measured = [f"{e.key} ({e.data['value']:.4g} {e.data['unit']})" for e in self.s.all("M1")
+        measured = [f"{e.key} ({e.data['value']:.4g} {e.data['unit']})" for e in self.s.all("results")
                     if e.data.get("value") is not None]
         out = ("\nMolecules already simulated by the team (do not repeat): " + ", ".join(measured)) if measured else ""
         if self.cfg.structured:
-            failed = sorted({e.key for e in self.s.all("M2") if e.kind == "failure"})
+            failed = sorted({e.key for e in self.s.all("failures")})
             if failed:
                 out += "\nMolecules whose simulation failed (do not repeat): " + ", ".join(failed)
         return out
@@ -97,10 +100,10 @@ class MemoryClient:
     def lookup(self, smiles: str, conditions: dict) -> float | None:
         """An existing result for the same molecule under the same conditions, if any."""
         key = chem.canonical(smiles)
-        for e in self.s.by_key("M1", key):
+        for e in self.s.by_key("results", key):
             c = e.data.get("conditions", {})
             if all(c.get(k) == v for k, v in conditions.items()) and e.data.get("value") is not None:
-                self.s.emit("reused", {"entry": e.id, "agent": self.agent, "key": key})
+                self.s.emit("reused", {"entry": e.id, "agent": self.agent, "key": key}, PRODUCER)
                 self._seen(e.data["value"])
                 self._reused.append(key)
                 return float(e.data["value"])
@@ -110,7 +113,7 @@ class MemoryClient:
     _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
     def _claim_key(self, key: str) -> str:
-        return self.s._k("claim", key)
+        return self.s._k("compute", key)
 
     async def claim_or_wait(self, smiles: str, conditions: dict, poll_s: float = 1.0) -> tuple[float | None, str | None]:
         """Before computing: (value, None) when the result exists or arrives while another computation of the same
@@ -127,7 +130,7 @@ class MemoryClient:
                 if value is not None:
                     self._waited(key, t0, "result")
                     return value, None
-                failed = [e for e in self.s.by_key("M2", key) if e.kind == "failure" and e.created_at >= t0]
+                failed = [e for e in self.s.by_key("failures", key) if e.created_at >= t0]
                 if failed:
                     self._waited(key, t0, "failure")
                     raise RuntimeError(f"{failed[0].data['error'] or 'computation failed'} (computed by another call)")
@@ -147,7 +150,7 @@ class MemoryClient:
 
     def _waited(self, key: str, t0: float, outcome: str) -> None:
         self.s.emit("waited", {"agent": self.agent, "key": key, "seconds": round(time.time() - t0, 1),
-                               "outcome": outcome})
+                               "outcome": outcome}, PRODUCER)
 
     def record_proposals(self, smiles_list: list[str]) -> None:
         keys = [chem.canonical(s) for s in smiles_list]
@@ -156,10 +159,10 @@ class MemoryClient:
             self._recent_proposals = (keys + self._recent_proposals)[:20]
         # what the memory holds when the proposals are made (the analysis agent reads the event later, after this
         # agent's own new results are stored, so it must not recompute this itself)
-        known = [k for k in keys if self.s.by_key("M1", k)]
-        failed = [k for k in keys if any(e.kind == "failure" for e in self.s.by_key("M2", k))]
+        known = [k for k in keys if self.s.by_key("results", k)]
+        failed = [k for k in keys if self.s.by_key("failures", k)]
         self.s.emit("proposals", {"agent": self.agent, "iteration": self.iteration, "keys": keys,
-                                  "known": known, "failed": failed})
+                                  "known": known, "failed": failed}, PRODUCER)
 
     # ------------------------------------------------------------------ execution
     def record_result(self, smiles: str, value: float, conditions: dict, task_id: str | None,
@@ -167,13 +170,15 @@ class MemoryClient:
         key = chem.canonical(smiles)
         prov = ProvRef(task_id=task_id, workflow_id=workflow_id, campaign_id=campaign_id, subtype="parsl_task",
                        activity_id="compute_ionization_energy")
-        eid, merged = self.s.add(result(key, QUANTITY, value, UNIT, conditions, self.agent, prov, campaign_id,
-                                        spelling=smiles))
+        eid, merged = self.s.publish(result(key, QUANTITY, value, UNIT, conditions, self.agent, prov, campaign_id,
+                                            spelling=smiles), PRODUCER, announce=False)
         if DOMAIN.valid(key):
             self.s.link(eid, self.s.molecule(key), "ABOUT", self.agent)
         self._seen(value)
         self._results.append(eid)
-        self.s.emit("result", {"entry": eid, "agent": self.agent, "key": key, "task_id": task_id, "merged": merged})
+        # announced on the results topic once its links exist: the analysis agent reads the result with them
+        self.s.emit("result", {"entry": eid, "agent": self.agent, "key": key, "task_id": task_id, "merged": merged},
+                    PRODUCER)
         return eid
 
     def record_failure(self, smiles: str, error: str, task_id: str | None, workflow_id: str | None,
@@ -182,14 +187,14 @@ class MemoryClient:
             return None
         key, fclass = chem.canonical(smiles), chem.failure_class(error)
         prov = ProvRef(task_id=task_id, workflow_id=workflow_id, campaign_id=campaign_id, subtype="parsl_task")
-        eid, _ = self.s.add(failure(key, fclass, str(error), self.agent, self.iteration, smiles, [prov.to_dict()],
-                                    campaign_id))
+        eid, _ = self.s.publish(failure(key, fclass, str(error), self.agent, self.iteration, smiles,
+                                        [prov.to_dict()], campaign_id), PRODUCER, announce=False)
         if DOMAIN.valid(key):
             self.s.link(eid, self.s.molecule(key), "ABOUT", self.agent)
         self._failures.append(eid)
         self._recent_failure_classes.add(fclass)
         self.s.emit("failure", {"entry": eid, "agent": self.agent, "key": key, "failure_class": fclass,
-                                "task_id": task_id})
+                                "task_id": task_id}, PRODUCER)
         return eid
 
     def _seen(self, value) -> None:
@@ -208,20 +213,20 @@ class MemoryClient:
         body, items = split_knowledge(text)
         prov_refs = [prov] if prov else []
         ids = [kid for it in items if (kid := self._statement(it, prov_refs))]
-        if ids:
-            self.s.emit("knowledge", {"entries": ids, "agent": self.agent})
+        if ids:                                   # announced on the claims topic once their links exist
+            self.s.emit("knowledge", {"entries": ids, "agent": self.agent}, PRODUCER)
         before = self._best_start
         improved = None if before is None and self.best is None else self.best != before   # best only moves forward
-        aid, _ = self.s.add(attempt(
+        aid, _ = self.s.publish(attempt(
             f"{self.agent}, iteration {self.iteration}: {len(self._proposals)} proposed, {len(self._results)} "
             f"computed, {len(self._reused)} reused, {len(self._failures)} failed"
             + (f", best {self.best:.4g}" if self.best is not None else ""), self.agent, self.iteration,
             self._proposals, self._proposed_at, self._reused, improved, before, self.best, plan[:EXCERPT],
             body[:EXCERPT], prov_refs,
-            self.cfg.campaign_id))
+            self.cfg.campaign_id), PRODUCER, announce=False)
         for eid in self._results + self._failures:
             self.s.link(eid, aid, "PART_OF", self.agent)
-        self.s.emit("attempt", {"entry": aid, "agent": self.agent, "iteration": self.iteration})
+        self.s.emit("attempt", {"entry": aid, "agent": self.agent, "iteration": self.iteration}, PRODUCER)
         self.iteration += 1
         if not self._failures:                  # failure classes met in the last iteration stay "recent"
             self._recent_failure_classes = set()
@@ -233,16 +238,16 @@ class MemoryClient:
         if not stmt:
             return None
         status = it.get("epistemic_status") if it.get("epistemic_status") in EPISTEMIC_STATUS else "hypothesis"
-        kid, _ = self.s.add(knowledge(stmt, status, self.agent, scope=str(it.get("scope", "")),
-                                      uncertainty=str(it.get("uncertainty", "")), prov_refs=prov_refs,
-                                      campaign_id=self.cfg.campaign_id))
+        kid, _ = self.s.publish(knowledge(stmt, status, self.agent, scope=str(it.get("scope", "")),
+                                          uncertainty=str(it.get("uncertainty", "")), prov_refs=prov_refs,
+                                          campaign_id=self.cfg.campaign_id), PRODUCER, announce=False)
         cited = {"SUPPORTED_BY": it.get("supporting_molecules"), "CONTRADICTED_BY": it.get("contradicting_molecules"),
                  "EXPLAINS": it.get("explains_molecules")}
         about = set(DOMAIN.entities_in(stmt))
         for rel, mols in cited.items():
             for m in mols if isinstance(mols, list) else []:
                 key = chem.canonical(str(m))
-                found = self.s.by_key("M1", key)[:1] or [e for e in self.s.by_key("M2", key) if e.kind == "failure"][:1]
+                found = self.s.by_key("results", key)[:1] or self.s.by_key("failures", key)[:1]
                 for e in found:             # the agent's citation of its evidence: proposed, not checked
                     self.s.link(kid, e.id, rel, self.agent, "llm")
                     about.add(key)
@@ -308,7 +313,7 @@ class MemoryClient:
         entries["M4"] = [e.id for e, _ in procs]
         ranks = {e.id: r for v in found.values() for e, _, r in v}
         self.s.emit(event, {"agent": self.agent, "iteration": self.iteration, "molecules": q.molecules,
-                            "entries": entries, "ranks": ranks, **payload})
+                            "entries": entries, "ranks": ranks, **payload}, PRODUCER)
 
     # ------------------------------------------------------------------ on demand
     def answer(self, question: str, smiles: str | None = None) -> str:

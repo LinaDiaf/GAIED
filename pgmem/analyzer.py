@@ -25,6 +25,10 @@ prompts of explanations, procedures and advice, so that they serve it):
              without improvement
   provenance redundant computations, LLM calls without tool calls, tasks in error (Flowcept records)
 
+Subscriptions: the analysis agent reads the streams of the results, failures, attempts and claims topics (one
+consumer group on each, messages processed in time order) and writes only its own topics: diagnoses, procedures,
+guidance and verdicts (pgmem/topics.py), plus relations in the shared graph.
+
 Processing: the rules run as soon as an event arrives; the LLM's interpretation (explanations, procedures, claim
 forms, advice) goes to a queue of its own, served only when no memory event is waiting, so that a slow or rate-limited
 LLM never delays the deterministic findings and guidance. Events and tasks are acknowledged once processed (Redis
@@ -52,10 +56,12 @@ from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTIO
 from .provenance import ProvenanceIndex, as_dict, is_computation, make_source, smiles_of
 from .retrieval import describe, procedure_history, unreliable
 from .schema import Entry, Guidance, diagnosis, molecule_node, motif_node, procedure
-from .store import MemoryStore
+from .store import MemoryStore, stream_order
+from .topics import ANALYZER_READS
 
 log = logging.getLogger("pgmem.analyzer")
 ME = "analysis-agent"
+PRODUCER = "analyzer"     # what the analysis agent writes: diagnoses, procedures, guidance, verdicts
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
 
 def _intent(a: Entry) -> str:
@@ -79,14 +85,15 @@ class Analyzer:
         self.llm = llm if (llm is not None or not cfg.analyzer_llm) else AnalysisLLM()
         self.source = source
         self.index: ProvenanceIndex = source.index if source is not None else ProvenanceIndex()
-        self.stream, self.group = store._k("events"), cfg.analyzer_group
+        self.streams = [store.log_key(t) for t in ANALYZER_READS]     # the topics it subscribes to
+        self.group = cfg.analyzer_group
         self.tasks = store._k("analyzer", "tasks")      # interpretation work for the LLM, done after the rules
         self.consumer = consumer or f"{socket.gethostname()}-{os.getpid()}"
         self.stats_key = store._k("analyzer", "stats")
         self.count_provenance = True           # records received during the run (provenance coverage)
         if source is not None:                 # 0 until records arrive: "none received" differs from "not measured"
             store.r.hsetnx(self.stats_key, "provenance_records", 0)
-        for stream in (self.stream, self.tasks):
+        for stream in (*self.streams, self.tasks):
             try:
                 store.r.xgroup_create(stream, self.group, id="0", mkstream=True)
             except redis.exceptions.ResponseError as exc:
@@ -94,21 +101,25 @@ class Analyzer:
                     raise
 
     # ================================================================== main loop
-    def _read(self, stream: str, count: int, block_ms: int | None, retry_idle_ms: int) -> list:
-        claimed = self.s.r.xautoclaim(stream, self.group, self.consumer, min_idle_time=retry_idle_ms,
-                                      start_id="0-0", count=count)
-        msgs = list(claimed[1]) if claimed else []
-        for _, batch in self.s.r.xreadgroup(self.group, self.consumer, {stream: ">"}, count=count,
-                                            block=block_ms) or []:
-            msgs.extend(batch)
-        return msgs
+    def _read(self, streams: list[str], count: int, block_ms: int | None, retry_idle_ms: int) -> list:
+        """Pending (failed earlier) and new messages of the streams, as (stream, id, fields), in time order across
+        the streams: a statement is read after the results it was written after."""
+        msgs = []
+        for stream in streams:
+            claimed = self.s.r.xautoclaim(stream, self.group, self.consumer, min_idle_time=retry_idle_ms,
+                                          start_id="0-0", count=count)
+            msgs += [(stream, i, f) for i, f in (claimed[1] if claimed else [])]
+        for stream, batch in self.s.r.xreadgroup(self.group, self.consumer, {s: ">" for s in streams},
+                                                 count=count, block=block_ms) or []:
+            msgs += [(stream, i, f) for i, f in batch]
+        return sorted(msgs, key=lambda m: stream_order(m[1]))
 
     def step(self, block_ms: int = 1000, retry_idle_ms: int = 30000) -> int:
-        """Process what is available, deterministic work first: pending (failed) and new memory events, new
-        provenance records; then, only when none came, one task of the LLM queue. Returns the number of items
-        processed."""
-        n = sum(self._handle(self.stream, i, f, self._on_event)
-                for i, f in self._read(self.stream, 50, block_ms, retry_idle_ms))
+        """Process what is available, deterministic work first: pending (failed) and new messages of the topics it
+        subscribes to, new provenance records; then, only when none came, one task of the LLM queue. Returns the
+        number of items processed."""
+        n = sum(self._handle(s, i, f, self._on_event)
+                for s, i, f in self._read(self.streams, 50, block_ms, retry_idle_ms))
         if self.source is not None:
             for rec in self.source.poll():
                 self._on_provenance(rec)
@@ -116,12 +127,13 @@ class Analyzer:
                     self.s.r.hincrby(self.stats_key, "provenance_records", 1)
                 n += 1
         if n == 0:
-            n += sum(self._handle(self.tasks, i, f, self._on_task)
-                     for i, f in self._read(self.tasks, 1, None, retry_idle_ms))
+            n += sum(self._handle(s, i, f, self._on_task)
+                     for s, i, f in self._read([self.tasks], 1, None, retry_idle_ms))
         return n
 
     def _handle(self, stream: str, msg_id: str, fields: dict, handler) -> bool:
-        done = self.s._k("analyzer", "done", stream.rsplit(":", 1)[-1])
+        name = stream.split(":")[-2] if stream.endswith(":log") else stream.rsplit(":", 1)[-1]
+        done = self.s._k("analyzer", "done", name)
         if self.s.r.sismember(done, msg_id):
             self.s.r.xack(stream, self.group, msg_id)
             return False
@@ -178,8 +190,8 @@ class Analyzer:
         did = self._fired(rule, key)
         new = did is None
         if new:
-            did, _ = self.s.add(diagnosis(rule, key, text, problem_type, status, ME, context, prov_refs,
-                                          self.cfg.campaign_id))
+            did, _ = self.s.publish(diagnosis(rule, key, text, problem_type, status, ME, context, prov_refs,
+                                              self.cfg.campaign_id), PRODUCER)
             self.s.r.hset(self.s._k("analyzer", "fired"), f"{rule}|{key}", did)
             if about is None and DOMAIN.valid(key) and self.s.exists(molecule_node(key)):
                 about = molecule_node(key)       # a diagnosis keyed by a molecule is about it
@@ -195,7 +207,7 @@ class Analyzer:
         """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES)."""
         if not self.cfg.guidance:
             return None
-        gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}))
+        gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}), PRODUCER)
         for node in applies:
             if node.startswith(("m2:", "m4:")):
                 self.s.link(gid, node, "APPLIES", ME)
@@ -249,12 +261,12 @@ class Analyzer:
         key = m1.key
         # redundant computations: the same molecule computed more than once (memory and provenance); one computation
         # appears in Flowcept as a tool_call and a parsl_task: count the parsl_task records, as the memory does
-        computed = {r["task_id"] for e in self.s.by_key("M1", key) for r in e.prov_refs if r.get("task_id")}
+        computed = {r["task_id"] for e in self.s.by_key("results", key) for r in e.prov_refs if r.get("task_id")}
         camp = {r.get("campaign_id") for r in m1.prov_refs}
         computed |= {r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
                      and r.get("campaign_id") in camp and chem.canonical(smiles_of(r) or "") == key}
         if len(computed) > 1:
-            results = [e.id for e in self.s.by_key("M1", key)]
+            results = [e.id for e in self.s.by_key("results", key)]
             did, new = self._diagnose("redundant_computation", key, f"{key} was computed {len(computed)} times",
                                       "workflow", "observation", results, [{"task_id": t} for t in sorted(computed)])
             if new:
@@ -304,7 +316,7 @@ class Analyzer:
         if f is None:
             return
         key, fclass, smiles = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
-        same = [e for e in self.s.by_key("M2", key) if e.kind == "failure"]
+        same = self.s.by_key("failures", key)
         if len(same) > 1:                        # the same molecule failed again
             confirmed = chem.confirm_cause(fclass, smiles)
             did, new = self._diagnose("repeated_failure", key, f"{key} failed {len(same)} times ({fclass})"
@@ -323,7 +335,7 @@ class Analyzer:
         motif, failures = self._pattern(f)
         if failures:
             self._recurring(fclass, motif, failures)
-        proc = next(iter(self.s.by_key("M4", f"{fclass}|{motif or '*'}")), None)
+        proc = next(iter(self.s.by_key("procedures", f"{fclass}|{motif or '*'}")), None)
         if proc is not None and proc.created_at < f.created_at and self.s.r.sadd(
                 self.s._k("analyzer", "applied"), f"{proc.id}|{f.author}"):
             self._guide(f"Procedure for {fclass} failures" + (f" of molecules with a {motif}" if motif else "")
@@ -345,13 +357,13 @@ class Analyzer:
             fails = [x for mol in mols for x in failing(mol)]
             n_fail = len({x.key for x in fails})
             n_ok = sum(1 for mol in mols if any(r.data.get("value") is not None and unreliable(self.s, r) is None
-                                                for r in self.s.by_key("M1", mol[4:])))
+                                                for r in self.s.by_key("results", mol[4:])))
             score = (n_fail / (n_fail + n_ok), n_fail)
             if n_fail >= 2 and (best is None or score > best[0]):
                 best = (score, m, fails)
         if best:
             return best[1], best[2]
-        fails = [e for e in self.s.all("M2") if e.kind == "failure" and e.data["failure_class"] == fclass]
+        fails = [e for e in self.s.all("failures") if e.data["failure_class"] == fclass]
         return None, fails if len({e.key for e in fails}) >= 2 else []
 
     def _recurring(self, fclass: str, motif: str | None, failures: list[Entry]) -> None:
@@ -363,7 +375,7 @@ class Analyzer:
         task = {"key": key, "failure_class": fclass, "motif": motif, "failures": [e.id for e in failures]}
         if self._fired("recurring_failure", key):
             self._diagnose("recurring_failure", key, "", "technical_failure", "observation", task["failures"])
-            if self.cfg.structured and not self.s.by_key("M4", key) and self.s.r.sadd(
+            if self.cfg.structured and not self.s.by_key("procedures", key) and self.s.r.sadd(
                     self.s._k("analyzer", "drafting"), key):       # the earlier draft was unusable: once more
                 self._defer("draft", **task)
             return
@@ -416,13 +428,14 @@ class Analyzer:
                               + ("\n".join(f"- [{k.id}] {describe(self.s, k)}" for k in know) or "- none"))
 
     def _store_procedure(self, key: str, fclass: str, motif: str | None, failures: list[Entry], d: dict) -> None:
-        if not d.get("actions") or self.s.by_key("M4", key):
+        if not d.get("actions") or self.s.by_key("procedures", key):
             return
         f = {k: _as_text(d.get(k, "")) for k in ("text", "trigger", "preconditions", "actions", "expected_outcome",
                                                   "limitations")}
-        pid, _ = self.s.add(procedure(f["text"] or f"Procedure for {key}", f["trigger"], f["preconditions"],
+        pid, _ = self.s.publish(procedure(f["text"] or f"Procedure for {key}", f["trigger"], f["preconditions"],
                                       f["actions"], f["expected_outcome"], f["limitations"], ME, key, fclass, motif,
-                                      [r for e in failures for r in e.prov_refs][:20], self.cfg.campaign_id))
+                                      [r for e in failures for r in e.prov_refs][:20], self.cfg.campaign_id),
+                                PRODUCER)
         if motif:
             self.s.link(pid, self.s.motif(motif), "ABOUT", ME)
         for e in failures:
@@ -435,7 +448,7 @@ class Analyzer:
     # ================================================================== knowledge
     def _on_knowledge(self, p: dict) -> None:
         good, bad = verification.results(self.s)
-        for kid in p.get("entries", []):
+        for kid in p.get("entries") or ([p["entry"]] if p.get("entry") else []):
             k = self.s.get(kid)
             if k is None:
                 continue
@@ -460,7 +473,7 @@ class Analyzer:
         k = self.s.get(p["entry"])
         if k is None or self.s.get_verification(k.id):
             return
-        measured = ", ".join(sorted({e.key for e in self.s.all("M1")}))[:3000]
+        measured = ", ".join(sorted({e.key for e in self.s.all("results")}))[:3000]
         claim = verification.normalize(self._llm_json(verification.extraction_prompt(),
                                                       f"Statement: {k.text}\nMeasured molecules: {measured}", with_goal=False))
         good, bad = verification.results(self.s)              # the results as they are now
@@ -492,8 +505,7 @@ class Analyzer:
         agent, known, failed = p.get("agent", ""), list(p.get("known", [])), list(p.get("failed", []))
         if not (known or failed):
             return
-        based = [e.id for k in known + failed for e in self.s.by_key("M1", k) + self.s.by_key("M2", k)
-                 if e.category == "M1" or e.kind == "failure"][:20]
+        based = [e.id for k in known + failed for e in self.s.by_key("results", k) + self.s.by_key("failures", k)][:20]
         did, new = self._diagnose("repeated_proposals", f"{agent}|{p.get('iteration')}",
                                   f"{agent} proposed {len(known)} already measured and {len(failed)} already failed "
                                   f"molecule(s): {', '.join((known + failed)[:8])}", "workflow", "observation", based)
@@ -565,7 +577,7 @@ class Analyzer:
             away = self._moving_away(a)
             if self.llm is not None and _intent(a).strip():
                 self._defer("goal_check", attempt=a.id, moving_away=away)
-        mine = sorted((e for e in self.s.by_key("M2", agent) if e.kind == "attempt"), key=lambda e: e.created_at)
+        mine = sorted(self.s.by_key("attempts", agent), key=lambda e: e.created_at)
         last = mine[-2:]
         if len(last) < 2 or any(e.data.get("improved") is not False for e in last) or self._fired(
                 "no_improvement", f"{agent}|{last[-1].id}"):
@@ -588,7 +600,7 @@ class Analyzer:
         """Results moving away from the goal: each of the agent's last TREND_ITERATIONS iterations with results
         scored worse than the one before. An observation on the numbers alone; whether the agent stopped pursuing
         the goal or pursues it with a wrong idea is for the reading of its plan. Returns the diagnosis id."""
-        mine = sorted((e for e in self.s.by_key("M2", a.author) if e.kind == "attempt" and e.created_at <= a.created_at),
+        mine = sorted((e for e in self.s.by_key("attempts", a.author) if e.created_at <= a.created_at),
                       key=lambda e: e.created_at)
         scored = [(e, s) for e in mine if (s := self._score(e)) is not None][-TREND_ITERATIONS:]
         if len(scored) < TREND_ITERATIONS or scored[-1][0].id != a.id or any(
@@ -646,9 +658,9 @@ class Analyzer:
 
     def _task_advise(self, p: dict) -> None:
         last = [e for e in (self.s.get(i) for i in p["attempts"]) if e is not None]
-        best = ranked(self.s.all("M1"))[:5]
-        fails = [e.text for e in self.s.all("M2") if e.kind == "failure"][-5:]
-        know = [describe(self.s, e) for e in self.s.recent("M3", self.cfg.retrieval_limit)]
+        best = ranked(self.s.all("results"))[:5]
+        fails = [e.text for e in self.s.all("failures")][-5:]
+        know = [describe(self.s, e) for e in self.s.recent("claims", self.cfg.retrieval_limit)]
         adv = self._llm_json(SUGGEST_DIRECTION, "Recent iterations:\n" + "\n".join(e.text for e in last)
                              + "\nTeam best results:\n" + "\n".join(e.text for e in best) + "\nFailures:\n"
                              + "\n".join(fails) + "\nKnowledge:\n" + "\n".join(know))
@@ -665,7 +677,7 @@ class Analyzer:
                           and chem.canonical(smiles_of(r) or "") == key})
             if len(ids) > 1:
                 self._diagnose("redundant_computation", key, f"{key} was computed {len(ids)} times", "workflow",
-                               "observation", [e.id for e in self.s.by_key("M1", key)], [{"task_id": t} for t in ids])
+                               "observation", [e.id for e in self.s.by_key("results", key)], [{"task_id": t} for t in ids])
         elif sub == "llm_call":
             if as_dict(rec.get("used")).get("has_tools") and not as_dict(rec.get("generated")).get("tool_calls"):
                 wf = rec.get("workflow_id", "")
@@ -702,22 +714,23 @@ class Analyzer:
         report["findings"] = [{"id": e.id, "rule": e.data["rule"], "text": e.text,
                                "problem_type": e.data["problem_type"], "epistemic_status": e.data["epistemic_status"],
                                "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"]))}
-                              for e in self.s.all("M2") if e.kind == "diagnosis"]
+                              for e in self.s.all("diagnoses")]
         report["procedures"] = [{"id": e.id, "text": e.text, "history": procedure_history(self.s, e.id)}
-                                for e in self.s.all("M4")]
+                                for e in self.s.all("procedures")]
         judged = [x for g in self.s.all_guidance() for x in self.g.outgoing(g.id, ["APPLIED_IN"])]
         gs = self.s.all_guidance()
         report["guidance"] = {"created": len(gs), "delivered": sum(1 for g in gs if g.delivered),
                               "judged": len(judged),
                               **{f"{k}_{v}": sum(1 for x in judged if x["props"].get(k) is b)
                                  for k in ("applied", "effective") for v, b in (("yes", True), ("no", False))}}
-        attempts = [e for e in self.s.all("M2") if e.kind == "attempt"]
+        attempts = self.s.all("attempts")
         report["strategy"] = {"attempts": len(attempts), "improving": sum(1 for e in attempts if e.data["improved"])}
-        waits = [json.loads(f.get("payload") or "{}") for _, f in self.s.r.xrange(self.stream)
+        waits = [json.loads(f.get("payload") or "{}") for _, f in self.s.events(("activity",))
                  if f.get("event") == "waited"]
         report["coordination"] = {"waits": len(waits), **{o: sum(1 for w in waits if w.get("outcome") == o)
                                                           for o in ("result", "failure", "computes")}}
         report["memory"] = {c: self.s.count(c) for c in ("M1", "M2", "M3", "M4")}
+        report["topics"] = self.s.topic_sizes()
         report["edges"] = self.g.count_by_type()
         return report
 
@@ -765,7 +778,7 @@ def main(argv: list[str] | None = None) -> None:
     cfg = Config.from_env()
     if cfg.mode == "off":
         cfg.mode = "full"                        # the analysis agent is only started when it is wanted
-    store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace)
+    store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace, cfg.redis_user, cfg.redis_password)
     store.set_goal(cfg.goal)                     # if the agents have not written it yet
     campaign = args.campaign or (latest_campaign(args.jsonl or cfg.jsonl_glob) if args.post else None)
     cfg.campaign_id = campaign

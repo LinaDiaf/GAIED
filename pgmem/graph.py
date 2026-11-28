@@ -24,7 +24,7 @@ What rests on a node is reached by following IMPACT edges backwards: a statement
 what contradicts it), a procedure on its failures and its justification, guidance on what it applies. Association
 edges give context and are never propagated.
 
-Redis keys (namespace pgmem:{ns}):
+Redis keys (namespace pgmem:{ns}:graph, shared by the agents and the analysis agent):
   edge:{id}       the edge (JSON)        out:{node} / in:{node}   ids of the edges leaving / entering a node
   edgekey         hash "source|type|target|origin" -> edge id (one edge per relation and origin: an author
                   may cite a result and a check may confirm it, two edges)

@@ -80,7 +80,7 @@ def results(store: MemoryStore, values: dict[str, float] | None = None) -> tuple
     """Reliable results by molecule (value, entry id of its first result), and the molecules that only have
     unreliable ones. `values` replaces the stored values (the evaluation checks with the true values)."""
     good, bad = {}, set()
-    for e in store.all("M1"):
+    for e in store.all("results"):
         v = e.data.get("value")
         if isinstance(v, (int, float)) and math.isfinite(v) and unreliable(store, e) is None:
             good.setdefault(e.key, ((values or {}).get(e.key, v), e.id))
@@ -164,7 +164,7 @@ def record(store: MemoryStore, entry_id: str, claim: dict, result: dict, trigger
     if prev != result["verdict"]:
         rec["history"] = rec["history"] + [{"t": t, "verdict": result["verdict"], "reason": result["reason"],
                                             "trigger": trigger}]
-    store.set_verification(entry_id, rec)
+    store.set_verification(entry_id, rec, "analyzer")     # verdicts are the analysis agent's topic
     for e in store.graph.outgoing(entry_id, ["SUPPORTED_BY", "CONTRADICTED_BY"]):
         if e["created_by"] == BY:
             store.graph.remove(e["id"])

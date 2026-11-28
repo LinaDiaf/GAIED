@@ -129,8 +129,7 @@ def graph_neighborhood(q: Query, cands: list[Entry], store: MemoryStore) -> list
 def retrieve(store: MemoryStore, category: str, q: Query, limit: int, channels: tuple, emb: Embedder | None = None,
              kinds: tuple | None = None, keep=None, scan: int = 500) -> list[tuple[Entry, float, dict]]:
     """The `limit` best entries of a category for the query: (entry, fused score, rank in each channel)."""
-    cands = [e for e in store.recent(category, scan)
-             if (kinds is None or e.kind in kinds) and (keep is None or keep(e))]
+    cands = [e for e in store.recent(category, scan, kinds) if keep is None or keep(e)]   # only those topics
     if not cands:
         return []
     rankings = {}

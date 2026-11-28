@@ -24,11 +24,11 @@ def store() -> MemoryStore:
 
 def chain(s: MemoryStore):
     """result <- statement <- procedure (a dependency chain), and a failure the procedure was derived from."""
-    r, _ = s.add(result("CC#N", "ionization_energy", 12.0, "eV", COND, "a1", ProvRef(task_id="t1")))
-    k, _ = s.add(knowledge("Nitriles have a high ionization energy", "hypothesis", "a1"))
-    f, _ = s.add(failure("NCC#N", "scf_not_converged", "SCF not converged", "a1", 0, "NCC#N"))
-    p, _ = s.add(procedure("Avoid nitriles", "t", "p", "a", "e", "l", "analysis-agent", "scf_not_converged|nitrile",
-                           "scf_not_converged", "nitrile"))
+    r, _ = s.publish(result("CC#N", "ionization_energy", 12.0, "eV", COND, "a1", ProvRef(task_id="t1")), "agent")
+    k, _ = s.publish(knowledge("Nitriles have a high ionization energy", "hypothesis", "a1"), "agent")
+    f, _ = s.publish(failure("NCC#N", "scf_not_converged", "SCF not converged", "a1", 0, "NCC#N"), "agent")
+    p, _ = s.publish(procedure("Avoid nitriles", "t", "p", "a", "e", "l", "analysis-agent", "scf_not_converged|nitrile",
+                               "scf_not_converged", "nitrile"), "analyzer")
     s.link(k, r, "SUPPORTED_BY", "a1", "llm")
     s.link(p, k, "JUSTIFIED_BY", "analysis-agent", "llm")
     s.link(p, f, "DERIVED_FROM", "analysis-agent")
@@ -61,7 +61,7 @@ def test_multi_hop_traversal_is_bounded_and_keeps_the_path():
 def test_contradiction_and_association_are_not_dependencies():
     s = store()
     r, k, _, _ = chain(s)
-    r2, _ = s.add(result("CCC#N", "ionization_energy", 8.0, "eV", COND, "a1", ProvRef(task_id="t2")))
+    r2, _ = s.publish(result("CCC#N", "ionization_energy", 8.0, "eV", COND, "a1", ProvRef(task_id="t2")), "agent")
     s.link(k, r2, "CONTRADICTED_BY", "verification")
     s.link(r2, s.molecule("CCC#N"), "ABOUT", "a1")
     assert s.graph.dependents(r2) == []                  # what contradicts a statement is not something it rests on

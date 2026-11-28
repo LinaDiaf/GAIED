@@ -33,6 +33,7 @@ import redis
 import yaml
 
 from pgmem.store import MemoryStore
+from pgmem.topics import ANALYZER_READS
 
 from .config import CONDITIONS, DESIGN, SCENARIOS, SERIES
 
@@ -102,18 +103,23 @@ def git_commit() -> str | None:
 
 
 def drain(store: MemoryStore, timeout_s: float) -> bool:
-    """Wait until the analysis agent has processed every memory event (nothing pending, nothing unread)."""
+    """Wait until the analysis agent has processed every message of the topics it subscribes to (nothing pending,
+    nothing unread)."""
     t0 = time.time()
     while time.time() - t0 < timeout_s:
-        try:
-            groups = store.r.xinfo_groups(store._k("events"))
-        except redis.exceptions.ResponseError:
-            return True
-        g = next((g for g in groups if g["name"] == "analyzer"), None)
-        if g is None or (g["pending"] == 0 and (g.get("lag") in (0, None))):
+        if all(_drained(store, store.log_key(t)) for t in ANALYZER_READS):
             return True
         time.sleep(2)
     return False
+
+
+def _drained(store: MemoryStore, stream: str) -> bool:
+    try:
+        groups = store.r.xinfo_groups(stream)
+    except redis.exceptions.ResponseError:
+        return True                                   # no stream: nothing was written there
+    g = next((g for g in groups if g["name"] == "analyzer"), None)
+    return g is None or (g["pending"] == 0 and g.get("lag") in (0, None))
 
 
 def watch_switch(recorder: ProvenanceRecorder, faults_path: str, faults_log: str, switch: dict, meta: dict,
@@ -220,9 +226,8 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     with open(os.path.join(run_dir, "memory.json"), "w") as fh:
         json.dump(store.export(), fh, indent=1, default=str)
     with open(os.path.join(run_dir, "events.json"), "w") as fh:
-        json.dump([{"id": i, "event": f.get("event"), "t": float(f.get("t", 0)),
-                    "payload": json.loads(f.get("payload") or "{}")}
-                   for i, f in store.r.xrange(store._k("events"))], fh, indent=1)
+        json.dump([{"id": i, "topic": f["topic"], "event": f.get("event"), "t": float(f.get("t", 0)),
+                    "payload": json.loads(f.get("payload") or "{}")} for i, f in store.events()], fh, indent=1)
     meta["ended_at"] = time.time()
     json.dump(meta, open(meta_path, "w"), indent=1)
     print(f"  {meta['status']} in {meta['ended_at'] - meta['started_at']:.0f} s", flush=True)

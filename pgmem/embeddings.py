@@ -63,7 +63,7 @@ class Embedder:
 
     def entries(self, entries: list) -> dict[str, list[float]]:
         """Vectors of entries (id -> vector), computed once per entry and cached."""
-        key = self.s._k("emb")
+        key = self.s._k("cache", "emb")
         cached = dict(zip([e.id for e in entries], self.s.r.hmget(key, [e.id for e in entries]))) if entries else {}
         out = {i: json.loads(v) for i, v in cached.items() if v}
         todo = [e for e in entries if e.id not in out]

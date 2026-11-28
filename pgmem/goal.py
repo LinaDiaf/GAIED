@@ -12,7 +12,9 @@ this function only.
     python -m pgmem.goal set "find molecules with high ionization energy"
 
 Namespace: --namespace or PGMEM_NAMESPACE (default "default"). A goal set before the campaign starts is kept: the
-agents and the analysis agent write PGMEM_GOAL only when the memory has none. The goal is fixed for a campaign.
+agents and the analysis agent write PGMEM_GOAL only when the memory has none. The goal is fixed for a campaign. It is
+the campaign topic, a human's (pgmem/topics.py): with ACL users (pgmem/acl.py), run this command as the human user
+(PGMEM_REDIS_USER=pgmem-human, PGMEM_REDIS_PASSWORD=...); the agents and the analysis agent can then only read it.
 """
 from __future__ import annotations
 
@@ -66,7 +68,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--namespace", default=os.environ.get("PGMEM_NAMESPACE", "default"))
     a = ap.parse_args(argv)
     s = MemoryStore.connect(os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379")),
-                            a.namespace)
+                            a.namespace, os.environ.get("PGMEM_REDIS_USER"), os.environ.get("PGMEM_REDIS_PASSWORD"))
     if a.command == "set":
         if not a.text:
             ap.error("set needs the goal text")

@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--add", nargs="*", default=[])
     a = ap.parse_args(argv)
     s = MemoryStore.connect(os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379")),
-                            a.namespace)
+                            a.namespace, os.environ.get("PGMEM_REDIS_USER"), os.environ.get("PGMEM_REDIS_PASSWORD"))
     export = s.export()
     counts = {c: s.count(c) for c in ("M1", "M2", "M3", "M4")}
     ids = campaign_ids(export)
@@ -86,8 +86,8 @@ def main(argv: list[str] | None = None) -> None:
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(f"{a.namespace}_memory.json", json.dumps(export, indent=1, default=str))
-        events = [{"id": i, "event": f.get("event"), "t": f.get("t"), "payload": json.loads(f.get("payload") or "{}")}
-                  for i, f in s.r.xrange(s._k("events"))]
+        events = [{"id": i, "topic": f["topic"], "event": f.get("event"), "t": f.get("t"),
+                   "payload": json.loads(f.get("payload") or "{}")} for i, f in s.events()]
         z.writestr(f"{a.namespace}_events.json", json.dumps(events, indent=1, default=str))
         for folder, paths in (("provenance", prov), ("analysis", reps), ("extra", extra)):
             for p in paths:

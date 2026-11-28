@@ -49,6 +49,9 @@ services:
       PGMEM_MODE: ${PGMEM_MODE:-off}
       PGMEM_NAMESPACE: ${PGMEM_NAMESPACE:-default}
       PGMEM_EMBED_MODEL: ${PGMEM_EMBED_MODEL:-nomic-embed-text}   # Ollama embedding model (semantic retrieval)
+      # ACL user of the agents (python -m pgmem.acl setup; empty: Redis's default user, no physical separation)
+      PGMEM_REDIS_USER: ${PGMEM_AGENT_REDIS_USER:-}
+      PGMEM_REDIS_PASSWORD: ${PGMEM_AGENT_REDIS_PASSWORD:-}
     volumes:
       - ..:/app                                   # the whole GAIED folder
 
@@ -66,6 +69,8 @@ services:
       PGMEM_MODE: full
       PGMEM_NAMESPACE: ${PGMEM_NAMESPACE:-default}
       PGMEM_ANALYZER_LLM: ${PGMEM_ANALYZER_LLM:-true}
+      PGMEM_REDIS_USER: ${PGMEM_ANALYZER_REDIS_USER:-}          # ACL user of the analysis agent (pgmem/acl.py)
+      PGMEM_REDIS_PASSWORD: ${PGMEM_ANALYZER_REDIS_PASSWORD:-}
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-}

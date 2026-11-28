@@ -87,7 +87,7 @@ def main() -> int:
 
     m1 = store.all("M1")
     m2 = store.all("M2")
-    reused = [e for _, b in store.r.xrange(store._k("events")) for e in [b] if b.get("event") == "reused"]
+    reused = [e for _, b in store.events() for e in [b] if b.get("event") == "reused"]
     checks = {
         "M1 observations recorded, each linked to a task id": bool(m1) and all(
             any(r.get("task_id") for r in e.prov_refs) for e in m1),
@@ -109,10 +109,10 @@ def main() -> int:
                                                 for g in store.all_guidance()),
         "statements received a verdict": bool(store.all_verifications()),
         "agents consulted the memory on demand (query_memory tool)": any(
-            b.get("event") == "memory_query" for _, b in store.r.xrange(store._k("events"))),
+            b.get("event") == "memory_query" for _, b in store.events()),
         "prompts received task-related results (context events with molecules)": any(
             b.get("event") == "context" and json.loads(b["payload"])["molecules"]
-            for _, b in store.r.xrange(store._k("events"))),
+            for _, b in store.events()),
     }
     # two agents with the same seed at the same time: the lock must prevent simultaneous duplicate computations
     ns2 = ns + "-parallel"
@@ -123,11 +123,11 @@ def main() -> int:
     asyncio.run(both())
     store2 = MemoryStore.connect(cfg.redis_host, cfg.redis_port, ns2)
     tasks = {e.key: len({r["task_id"] for r in e.prov_refs if r.get("task_id")}) for e in store2.all("M1")}
-    waits = [b for _, b in store2.r.xrange(store2._k("events")) if b.get("event") == "waited"]
+    waits = [b for _, b in store2.events() if b.get("event") == "waited"]
     print(f"   parallel run: {len(tasks)} molecules, computations per molecule {sorted(set(tasks.values()))}, "
           f"{len(waits)} waits")
     checks["parallel agents: each molecule computed once (lock)"] = bool(tasks) and max(tasks.values()) == 1
-    checks["parallel agents: no lock left behind"] = not list(store2.r.scan_iter(store2._k("claim", "*")))
+    checks["parallel agents: no lock left behind"] = not list(store2.r.scan_iter(store2._k("compute", "*")))
     store2.reset()
     # the scripted model runs out of molecules, then answers without any tool call: the agent must not block
     ns3 = ns + "-notools"

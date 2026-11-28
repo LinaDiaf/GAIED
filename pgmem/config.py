@@ -34,6 +34,8 @@ class Config:
     namespace: str = "default"
     redis_host: str = "localhost"
     redis_port: int = 6379
+    redis_user: str | None = None           # ACL user of this process (pgmem/acl.py); None: Redis's default user
+    redis_password: str | None = None
     campaign_id: str | None = None
     goal: str = DEFAULT_GOAL                # the campaign goal, kept in the memory for the analysis agent
     retrieval_limit: int = 5                # entries per section of a prompt (prompt size, not a scientific rule)
@@ -72,6 +74,8 @@ class Config:
             namespace=os.environ.get("PGMEM_NAMESPACE", "default"),
             redis_host=os.environ.get("REDIS_HOST", "localhost"),
             redis_port=int(os.environ.get("REDIS_PORT", "6379")),
+            redis_user=os.environ.get("PGMEM_REDIS_USER") or None,
+            redis_password=os.environ.get("PGMEM_REDIS_PASSWORD") or None,
             campaign_id=os.environ.get("FLOWCEPT_CAMPAIGN_ID"),
             goal=os.environ.get("PGMEM_GOAL", DEFAULT_GOAL),
             retrieval_limit=int(os.environ.get("PGMEM_RETRIEVAL_LIMIT", "5")),
