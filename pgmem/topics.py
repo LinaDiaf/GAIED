@@ -10,7 +10,7 @@ is stored, who may write it and how far it can be trusted (its legitimacy).
   claims       M3     the agents' statements (LLM)            agent      statement       verdict computed apart
   diagnoses    M2     the analysis agent's readings           analyzer   interpretation  one per rule and key
   procedures   M4     reusable procedures                     analyzer   instruction     one per failure class/motif
-  guidance     -      messages to the agents                  analyzer   instruction     delivered once per agent
+  guidance     -      messages to the agents                  analyzer   instruction     delivered again when not applied or not effective
   verdicts     -      verdicts of claims and diagnoses        analyzer   computed check  recomputed on new results
   campaign     -      the campaign goal                       human      mandate         set before the campaign
   activity     -      deliveries, reuse, waits, retrievals    agent      account         append-only
@@ -56,7 +56,7 @@ TOPICS: dict[str, Topic] = {t.name: t for t in (
     Topic("claims", "agent", "statement", "revisable: the verdict is computed apart", "M3", "knowledge"),
     Topic("diagnoses", "analyzer", "interpretation", "one per rule and key, evidence added", "M2", "diagnosis"),
     Topic("procedures", "analyzer", "instruction", "one per failure class and motif", "M4", "procedure"),
-    Topic("guidance", "analyzer", "instruction", "delivered once per agent, judged once"),
+    Topic("guidance", "analyzer", "instruction", "one per request; delivered again while not applied or not effective"),
     Topic("verdicts", "analyzer", "computed check", "recomputed when new results arrive"),
     Topic("campaign", "human", "mandate", "set before the campaign"),
     Topic("activity", "agent", "account", "append-only"),
@@ -73,6 +73,7 @@ ANALYZER_ONLY = ("analyzer",)                     # the analysis agent's own sta
 EVENT_TOPIC = {
     "result": "results", "failure": "failures", "attempt": "attempts", "proposals": "attempts",
     "knowledge": "claims", "diagnosis": "diagnoses", "procedure": "procedures", "guidance": "guidance",
+    "guidance_reminder": "guidance",
     "reused": "activity", "waited": "activity", "context": "activity", "memory_query": "activity",
     "guidance_delivered": "activity",
 }

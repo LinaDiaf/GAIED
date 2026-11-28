@@ -69,3 +69,10 @@ layers are kept; each kind of information is now a topic with its own keys and s
 (merges recorded beside them); a delivery no longer rewrites the guidance; the analysis agent subscribes to four
 topics instead of filtering one stream. The rules, prompts and evaluation are unchanged; memories of v3 are not
 read by v4 (new namespaces).
+
+**Redundancy.** Statements restated in other words are merged into the team's statement (guards on molecules,
+numbers, negation, direction and comparison order, then embedding similarity; each merge kept for audit). Guidance
+is created once per request and delivered again, as a reminder, while it is not applied or not effective, or when
+its problem occurs again after being judged; a guidance still waiting for its judgement is not stacked. In the
+Qwen3.6 pilot a new repeated-proposal guidance was created at each iteration (6 in one run), often about the same
+molecules; a paraphrased statement ("computed" / "calculated") was stored twice.

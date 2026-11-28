@@ -171,7 +171,9 @@ def procedure(text: str, trigger: str, preconditions: str, actions: str, expecte
 @dataclass
 class Guidance:
     """A message of the analysis agent to scientific agents. It is a node of the graph: what it applies or is based
-    on (APPLIES) and where it was applied (APPLIED_IN) are edges; `delivered` is its delivery log."""
+    on (APPLIES) and where it was applied (APPLIED_IN, one judgement per delivery round) are edges. Read with it:
+    `delivered`, its delivery log ({agent, node, t, round}); `rounds`, the current delivery round per agent (1 when
+    absent; a reminder opens the next); `reminders`, why it was delivered again ({agent, round, reason, t})."""
     message: str
     problem_type: str | None
     epistemic_status: str
@@ -179,12 +181,20 @@ class Guidance:
     check: dict = field(default_factory=dict)   # machine-checkable part: {"avoid_keys": [...], "failure_class": ...}
     id: str = ""
     created_at: float = 0.0
-    delivered: list[dict] = field(default_factory=list)     # {agent, node, t}
+    delivered: list[dict] = field(default_factory=list)     # {agent, node, t, round}
+    rounds: dict = field(default_factory=dict)                # agent -> current delivery round
+    reminders: list[dict] = field(default_factory=list)       # {agent, round, reason, t}
 
     def __post_init__(self) -> None:
         _status(self.epistemic_status)
         self.id = self.id or new_id("G")
         self.created_at = self.created_at or now()
+
+    def round_for(self, agent: str) -> int:
+        return int(self.rounds.get(agent, 1))
+
+    def deliveries(self, agent: str, rnd: int | None = None) -> list[dict]:
+        return [d for d in self.delivered if d["agent"] == agent and (rnd is None or d.get("round", 1) == rnd)]
 
     def to_dict(self) -> dict:
         return asdict(self)

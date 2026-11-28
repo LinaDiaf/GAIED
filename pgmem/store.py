@@ -134,21 +134,27 @@ class MemoryStore:
         return self.graph.add(source, target, relation, by, origin, **props)
 
     # ------------------------------------------------------------------ entries
-    def publish(self, e: Entry, producer: str, announce: bool = True) -> tuple[str, bool]:
+    def publish(self, e: Entry, producer: str, announce: bool = True, same_as: Entry | None = None,
+                **merge_info) -> tuple[str, bool]:
         """Write an entry in its topic; returns (id, merged). Only the topic's producer may write it. A duplicate
         is not written: it is merged into the existing entry (its new Flowcept references are recorded with the
-        merge, the entry itself is never rewritten). With `announce`, a message on the topic's stream in the same
-        transaction; without, the producer announces the entry itself (emit) once it has linked it, so that a
-        subscriber reads the entry with its relations."""
+        merge, the entry itself is never rewritten). `same_as`: the existing entry the producer found this one to
+        be a duplicate of (a paraphrased statement, pgmem/dedup.py), merged with `merge_info` in its history. With
+        `announce`, a message on the topic's stream in the same transaction; without, the producer announces the
+        entry itself (emit) once it has linked it, so that a subscriber reads the entry with its relations."""
         topic = e.topic
         self._check(topic, producer)
+        if same_as is not None and same_as.topic != topic:
+            raise ValueError("a duplicate is merged into an entry of its own topic")
         with self._lock(f"{topic}:{e.key or normalize(e.text)[:80]}"):
-            same = self._duplicate_of(e)
+            same = same_as or self._duplicate_of(e)
             pipe = self.r.pipeline()                     # MULTI/EXEC: the entry and its message, or nothing
             if same is not None:
                 added = [p for p in e.prov_refs if p not in same.prov_refs]
+                change = "merged paraphrase" if same_as is not None else "merged duplicate"
                 pipe.rpush(self._k(topic, "merges", same.id), json.dumps(
-                    {"t": now(), "by": e.author, "change": "merged duplicate", "prov_refs_added": added}))
+                    {"t": now(), "by": e.author, "change": change, "prov_refs_added": added,
+                     **({"text": e.text} if same_as is not None else {}), **merge_info}, default=str))
                 eid, merged = same.id, True
             else:
                 pipe.set(self._k(topic, "e", e.id), json.dumps(e.to_dict()), nx=True)
@@ -262,32 +268,62 @@ class MemoryStore:
         return sorted(out, key=lambda m: stream_order(m[0]))
 
     # ------------------------------------------------------------------ guidance (analysis agent)
-    def add_guidance(self, g: Guidance, producer: str) -> str:
+    def add_guidance(self, g: Guidance, producer: str, identity: str | None = None) -> str:
+        """New guidance; `identity` (what it asks, to whom) indexes it, so that the same request is delivered again
+        instead of being created twice (guidance_with)."""
         self._check("guidance", producer)
         pipe = self.r.pipeline()
         pipe.set(self._k("guidance", "e", g.id), json.dumps(g.to_dict()), nx=True)
         pipe.zadd(self._k("guidance", "index"), {g.id: g.created_at})
+        if identity:
+            pipe.hsetnx(self._k("guidance", "identity"), identity, g.id)
         pipe.xadd(self.log_key("guidance"), {"event": "guidance", "t": str(now()), "payload": json.dumps(
             {"guidance": g.id, "target": g.target, "problem_type": g.problem_type})})
         pipe.execute()
         return g.id
 
     def _guidance(self, ids: list[str]) -> list[Guidance]:
-        """Guidance with its delivery log, which the agents keep in their activity topic."""
+        """Guidance with its delivery log (kept by the agents in their activity topic), its current delivery round
+        per agent and its reminders (kept by the analysis agent)."""
         if not ids:
             return []
         pipe = self.r.pipeline(transaction=False)
         for i in ids:
             pipe.get(self._k("guidance", "e", i))
             pipe.lrange(self._k("activity", "delivered", i), 0, -1)
+            pipe.hgetall(self._k("guidance", "rounds", i))
+            pipe.lrange(self._k("guidance", "reminders", i), 0, -1)
         raw = pipe.execute()
         out = []
-        for body, deliveries in zip(raw[::2], raw[1::2]):
+        for body, deliveries, rounds, reminders in zip(raw[::4], raw[1::4], raw[2::4], raw[3::4]):
             if body:
                 g = Guidance.from_dict(json.loads(body))
                 g.delivered = [json.loads(d) for d in deliveries]
+                g.rounds = {a: int(n) for a, n in rounds.items()}
+                g.reminders = [json.loads(x) for x in reminders]
                 out.append(g)
         return out
+
+    def guidance_with(self, identity: str) -> Guidance | None:
+        gid = self.r.hget(self._k("guidance", "identity"), identity)
+        return self.get_guidance(gid) if gid else None
+
+    def remind(self, gid: str, agent: str, reason: str, producer: str) -> int:
+        """Deliver guidance again to an agent (not applied, not effective, or the problem occurred again): its
+        delivery round for that agent goes up by one. Returns the new round."""
+        self._check("guidance", producer)
+        g = self.get_guidance(gid)
+        if g is None:
+            return 0
+        rnd = g.round_for(agent) + 1
+        pipe = self.r.pipeline()
+        pipe.hset(self._k("guidance", "rounds", gid), agent, rnd)
+        pipe.rpush(self._k("guidance", "reminders", gid), json.dumps({"agent": agent, "round": rnd,
+                                                                       "reason": reason, "t": now()}))
+        pipe.xadd(self.log_key("guidance"), {"event": "guidance_reminder", "t": str(now()), "payload": json.dumps(
+            {"guidance": gid, "agent": agent, "round": rnd, "reason": reason})})
+        pipe.execute()
+        return rnd
 
     def get_guidance(self, gid: str) -> Guidance | None:
         got = self._guidance([gid])
@@ -297,20 +333,24 @@ class MemoryStore:
         return self._guidance(self.r.zrange(self._k("guidance", "index"), 0, -1))
 
     def pending_guidance(self, agent: str) -> list[Guidance]:
-        seen = self.r.smembers(self._k("activity", "seen", agent))
-        return [g for g in self.all_guidance() if g.id not in seen and g.target in ("*", agent)]
+        """Guidance for this agent not yet delivered in its current round (a reminder opens a new round)."""
+        return [g for g in self.all_guidance()
+                if g.target in ("*", agent) and not g.deliveries(agent, g.round_for(agent))]
 
     def mark_delivered(self, gid: str, agent: str, node: str) -> None:
-        """The delivery of guidance to an agent: written by the agent, in its activity (the guidance itself, written
-        by the analysis agent, is not changed)."""
-        if not self.r.exists(self._k("guidance", "e", gid)):
+        """The delivery of guidance to an agent, in its current round: written by the agent, in its activity (the
+        guidance itself, written by the analysis agent, is not changed)."""
+        g = self.get_guidance(gid)
+        if g is None:
             return
-        d = {"agent": agent, "node": node, "t": now()}
+        rnd = g.round_for(agent)
+        if g.deliveries(agent, rnd):
+            return
         pipe = self.r.pipeline()
-        pipe.rpush(self._k("activity", "delivered", gid), json.dumps(d))
-        pipe.sadd(self._k("activity", "seen", agent), gid)
+        pipe.rpush(self._k("activity", "delivered", gid), json.dumps({"agent": agent, "node": node, "t": now(),
+                                                                       "round": rnd}))
         pipe.execute()
-        self.emit("guidance_delivered", {"guidance": gid, "agent": agent, "node": node}, "agent")
+        self.emit("guidance_delivered", {"guidance": gid, "agent": agent, "node": node, "round": rnd}, "agent")
 
     # ------------------------------------------------------------------ maintenance
     def topic_sizes(self) -> dict[str, int]:

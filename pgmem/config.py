@@ -45,6 +45,8 @@ class Config:
     on_demand: bool = True                  # agents may call the query_memory tool at experiment selection
     memory_queries: int = 2                 # rounds of memory questions allowed before deciding
     claim_ttl_s: int = 600                  # a per-molecule lock left by a crashed agent expires after this
+    claim_dedup: bool = True                # a statement restating a team statement is merged into it (dedup.py)
+    claim_similarity: float = 0.9           # cosine of the embeddings above which guarded paraphrases are merged
     analyzer_group: str = "analyzer"
     analyzer_llm: bool = True               # False: the analysis agent runs its deterministic rules only
     analysis_depth: int = 3                 # how far the analysis agent follows what rests on a node
@@ -85,6 +87,8 @@ class Config:
             on_demand=_bool("PGMEM_ON_DEMAND", True),
             memory_queries=int(os.environ.get("PGMEM_MEMORY_QUERIES", "2")),
             claim_ttl_s=int(os.environ.get("PGMEM_CLAIM_TTL_S", "600")),
+            claim_dedup=_bool("PGMEM_CLAIM_DEDUP", True),
+            claim_similarity=float(os.environ.get("PGMEM_CLAIM_SIMILARITY", "0.9")),
             analyzer_llm=_bool("PGMEM_ANALYZER_LLM", True),
             analysis_depth=int(os.environ.get("PGMEM_ANALYSIS_DEPTH", "3")),
             analysis_sources=_list("PGMEM_ANALYSIS_SOURCES", SOURCES, SOURCES),

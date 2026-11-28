@@ -36,6 +36,7 @@ edge. Provenance stays in Flowcept: the memory refers to it, it never copies it.
 | `pgmem/domain.py`, `pgmem/chem.py` | the domain interface and its chemistry instance (molecules, motifs, similarity) |
 | `pgmem/retrieval.py`, `pgmem/embeddings.py` | hybrid retrieval (BM25, embeddings, Tanimoto, graph; RRF) and completion |
 | `pgmem/verification.py` | verdicts of statements against the results |
+| `pgmem/dedup.py` | paraphrased statements: deterministic guards, then the similarity of their embeddings |
 | `pgmem/agent_client.py` | what an agent does with the memory at each point of its workflow; the per-molecule lock |
 | `pgmem/analyzer.py`, `pgmem/llm.py` | the analysis agent and its prompts |
 | `pgmem/provenance.py` | adapter to Flowcept (JSONL files, online channel) |
@@ -104,7 +105,7 @@ memory: reading M2 reads three topics, and a reader that needs one kind reads it
 | `claims` | M3 | the agents' statements | agent (LLM) | statement | the verdict is computed apart |
 | `diagnoses` | M2 | readings of a problem | analysis agent | interpretation | one per rule and key |
 | `procedures` | M4 | reusable procedures | analysis agent | instruction | one per failure class and motif |
-| `guidance` | | messages to the agents | analysis agent | instruction | delivered once per agent |
+| `guidance` | | messages to the agents | analysis agent | instruction | one per request; delivered again while not applied or not effective |
 | `verdicts` | | verdicts of claims and diagnoses | analysis agent | computed check | recomputed on new results |
 | `campaign` | | the campaign goal | human | mandate | set before the campaign |
 | `activity` | | deliveries, reuse, waits, retrievals | agent | account | append-only |
@@ -156,9 +157,11 @@ Namespace `pgmem:{ns}` (one per experiment):
 {topic}:index, {topic}:key:{key}    ids of the topic by time; ids with that exact key (molecule, agent, rule key)
 {topic}:log                         the topic's stream (one message per write; consumer groups of the analysis agent)
 guidance:e:{id}, guidance:index     guidance and its index
+guidance:identity                   what a guidance asks and to whom -> its id (one guidance per request)
+guidance:rounds:{gid}               its current delivery round per agent; guidance:reminders:{gid}: why it was resent
 verdicts:records                    verdict records of claims and diagnoses, by entry id
 campaign:goal                       the campaign goal
-activity:delivered:{gid}            deliveries of a guidance (agent, node, time); activity:seen:{agent}
+activity:delivered:{gid}            deliveries of a guidance (agent, node, time, round)
 activity:log                        reuse, waits, retrievals (context, memory_query), deliveries
 graph:edge:{id}, graph:out:{node}, graph:in:{node}, graph:edgekey, graph:edges, graph:entities
                                     the relations (an edge as JSON, the edges leaving / entering a node,
@@ -185,6 +188,35 @@ store.link(...)                          # g.add through the store; store.molecu
 
 Unknown relations, node types that a relation does not allow, missing nodes and unknown origins are refused;
 an edge already there is returned instead of a duplicate.
+
+## Redundancy
+
+**Statements (claims).** An exact restatement (same text, case and spacing aside) is merged into the existing
+statement, as before. A paraphrase is merged too (`pgmem/dedup.py`), in two steps. Deterministic guards first, all
+required: the same epistemic status, the same molecules (named or cited), the same motifs, the same numbers, the
+same negation, the same direction words (higher / lower...), and for a comparison each side matched with the same
+side ("A higher than B" is not "B higher than A"). Then the similarity of their embeddings (the semantic channel's
+model) at least `PGMEM_CLAIM_SIMILARITY` (0.9); for a comparison, the whole text and each side. Candidates are the
+statements about the same molecules (through the graph), or the 200 most recent when it names none. The merge
+records the paraphrase, its author and the similarity in the statement's history; the statement and its verdict
+do not change, and the new citations become evidence edges of the existing statement. Without an embedding model
+only exact restatements are merged. `PGMEM_CLAIM_DEDUP=false` switches paraphrase detection off.
+
+**Guidance.** One guidance per request: the same target, problem type and machine-checkable part (molecules or
+motif to avoid, failure class), or the same text when it has none. When the problem occurs again, no second
+guidance is created: the existing one is delivered again. A guidance is delivered in rounds, per agent:
+
+| Situation | What happens |
+|---|---|
+| delivered, not yet judged (no proposals since) | nothing: the agent has not had its chance yet; it is not stacked twice |
+| judged applied and effective | nothing |
+| judged not applied, or not effective | a reminder: the next round opens for that agent |
+| the problem occurs again after it was judged | a reminder |
+
+A reminder is recorded (`guidance:reminders:{gid}`: agent, round, reason) and delivered with its lead:
+"REMINDER (delivery 2, not applied): ...". Each round is judged on its own (`APPLIED_IN` with `round`). There is no
+limit to the number of rounds: guidance delivered many times without effect is itself a finding (what the agent
+ignores). Measured: `guidance_reminders`, `guidance_applied_after_reminder`, `statements_paraphrases_merged`.
 
 ## Reliability: two axes
 
@@ -308,7 +340,7 @@ procedure or advise a change of direction). It never rewrites an entry.
 | knowledge (`claims`) | statement on an unreliable result | its `SUPPORTED_BY` edges | diagnosis; guidance to its author |
 | | verdict | | verdict; when contradicted: diagnosis with what rests on it, guidance to its author, and to every agent when procedures rest on it |
 | proposals (`attempts`) | repeated proposals | | diagnosis; guidance to the agent |
-| attempt (`attempts`) | guidance judgement | the attempt's `PART_OF` results and failures | `APPLIED_IN` edge: applied (none of the molecules or motif warned against proposed), effective (none recomputed, no new failure of the class) |
+| attempt (`attempts`) | guidance judgement | the attempt's `PART_OF` results and failures | `APPLIED_IN` edge per delivery round: applied (none of the molecules or motif warned against proposed), effective (none recomputed, no new failure of the class); not applied or not effective: delivered again as a reminder |
 | | procedure no longer effective | the procedure's applications; its `JUSTIFIED_BY` statements | diagnosis; guidance to every agent naming the statements it rests on |
 | | results moving away from the goal | the scores of the agent's last 3 iterations | diagnosis (observation) |
 | | goal drift (LLM task, every iteration) | the attempt's plan and conclusions, the goal, the observation above | diagnosis quoting the agent, kept only if the quote is in its text; guidance recalling the goal, unless it has one not yet received; judged on its next iteration (applied: no drift; effective: results closer to the goal) |
@@ -348,7 +380,11 @@ process: the pool worker is a fork whose Flowcept buffer is never flushed), `[ga
 
 ## Limitations
 
-- Guidance is judged once per agent, on its next proposals and their outcome; "applied" is visible behaviour.
+- Guidance is judged once per agent and delivery round, on the next proposals and their outcome; "applied" is
+  visible behaviour. Guidance without a machine-checkable part (LLM advice) is not judged, so never reminded.
+- Paraphrase detection depends on the embedding model and its threshold (`PGMEM_CLAIM_SIMILARITY`): the guards
+  prevent merging statements that differ in molecules, numbers, negation, direction or comparison order, not two
+  statements that differ in some other way the embeddings miss; every merge keeps the paraphrase for audit.
 - A procedure for one motif is judged effective when no new failure of its class occurs; after a change of the
   failing motif it is reported as no longer effective, while a new procedure is derived for the new motif.
 - Nothing revises the memory: a contradicted statement or an outdated procedure stays, marked by its verdict,
@@ -377,6 +413,7 @@ process: the pool worker is a fork whose Flowcept buffer is never flushed), `[ga
 | `PGMEM_EMBED_MODEL`, `OLLAMA_URL` | `nomic-embed-text`, `http://localhost:11434` | embedding model of the semantic channel (off for the process if unreachable) |
 | `PGMEM_ON_DEMAND`, `PGMEM_MEMORY_QUERIES` | `true`, `2` | the `query_memory` tool and its rounds per decision |
 | `PGMEM_CLAIM_TTL_S` | `600` | expiry of a per-molecule lock |
+| `PGMEM_CLAIM_DEDUP`, `PGMEM_CLAIM_SIMILARITY` | `true`, `0.9` | merge paraphrased statements; cosine threshold of their embeddings, after the guards |
 | `PGMEM_ANALYZER_LLM` | `true` | `false`: the analysis agent runs its deterministic rules only (its LLM queue is not served) |
 | `PGMEM_ANALYSIS_DEPTH` | `3` | how far the analysis agent follows what rests on a node |
 | `PGMEM_ANALYSIS_SOURCES` | `memory,provenance` | sources the analysis agent analyzes (the judgement of guidance always runs) |
@@ -419,6 +456,7 @@ Redis required (`REDIS_HOST`, `REDIS_PORT`):
 ```bash
 python tests/test_graph.py              # the graph: edges, both directions, traversal, duplicates, deletion
 python tests/test_topics.py             # topics: physical separation, one producer per topic, Redis ACL users
+python tests/test_redundancy.py         # paraphrased statements merged; guidance resent while not applied/effective
 python tests/test_pgmem.py              # memory, retrieval, verdicts, analysis agent (scripted LLM, no xTB)
 python tests/test_pgmem_agent_loop.py   # GAIED's real agents and LangGraph loop with the analysis agent
 python tests/test_pgmem_flowcept.py     # Flowcept online channel and post-execution analysis

@@ -18,7 +18,8 @@ prompts of explanations, procedures and advice, so that they serve it):
              procedure applied when it already exists
   knowledge  a statement resting on an unreliable result; its verdict, and what rests on it when it is contradicted
   proposals  proposals of molecules the team already measured or saw fail
-  attempt    whether the guidance an agent received was applied and effective (APPLIED_IN edges); a procedure that
+  attempt    whether the guidance an agent received was applied and effective (APPLIED_IN edges), delivered again
+             when it was not; a procedure that
              worked before and no longer does; results moving away from the campaign goal over three iterations;
              goal drift: the LLM reads the plan and conclusions against the goal, its finding is kept only when the
              sentence it quotes is in the agent's text (then the goal is recalled to that agent); two iterations
@@ -39,6 +40,7 @@ task id; the records received online are counted, so a loss on Flowcept's channe
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -56,13 +58,20 @@ from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTIO
 from .provenance import ProvenanceIndex, as_dict, is_computation, make_source, smiles_of
 from .retrieval import describe, procedure_history, unreliable
 from .schema import Entry, Guidance, diagnosis, molecule_node, motif_node, procedure
-from .store import MemoryStore, stream_order
+from .store import MemoryStore, normalize, stream_order
 from .topics import ANALYZER_READS
 
 log = logging.getLogger("pgmem.analyzer")
 ME = "analysis-agent"
 PRODUCER = "analyzer"     # what the analysis agent writes: diagnoses, procedures, guidance, verdicts
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
+
+def guidance_identity(target: str, problem_type: str | None, check: dict | None, message: str) -> str:
+    """What guidance asks and to whom: its machine-checkable part when it has one (molecules or motif to avoid,
+    failure class), else its text."""
+    what = json.dumps(check, sort_keys=True) if check else normalize(message)
+    return hashlib.sha1(json.dumps([target, problem_type, what]).encode()).hexdigest()
+
 
 def _intent(a: Entry) -> str:
     """What an agent wrote of its aims in an iteration: its plan and conclusions."""
@@ -204,14 +213,35 @@ class Analyzer:
 
     def _guide(self, message: str, problem_type: str | None, status: str, applies: list[str], target: str = "*",
                check: dict | None = None) -> str | None:
-        """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES)."""
+        """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES). The same
+        request to the same target (same problem type, same machine-checkable part, or the same text when it has
+        none) is not created twice: the problem occurred again, so the existing guidance is delivered again to each
+        agent that already had its chance to apply it (judged in its current round); one still waiting for its
+        delivery or its judgement keeps it as it is."""
         if not self.cfg.guidance:
             return None
-        gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}), PRODUCER)
+        ident = guidance_identity(target, problem_type, check, message)
+        g = self.s.guidance_with(ident)
+        if g is None:
+            gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}), PRODUCER, ident)
+        else:
+            gid = g.id
+            agents = [target] if target != "*" else sorted({d["agent"] for d in g.delivered})
+            for agent in agents:
+                if self._judged(gid, agent, g.round_for(agent)):
+                    self._remind(gid, agent, "the problem occurred again")
         for node in applies:
             if node.startswith(("m2:", "m4:")):
                 self.s.link(gid, node, "APPLIES", ME)
         return gid
+
+    def _judged(self, gid: str, agent: str, rnd: int) -> bool:
+        return any(e["props"].get("agent") == agent and e["props"].get("round", 1) == rnd
+                   for e in self.g.outgoing(gid, ["APPLIED_IN"]))
+
+    def _remind(self, gid: str, agent: str, reason: str) -> None:
+        self.s.remind(gid, agent, reason, PRODUCER)
+        self.s.r.hincrby(self.stats_key, "guidance_reminders", 1)
 
     def _llm_json(self, system: str, user: str, with_goal: bool = True) -> dict:
         """An LLM answer as JSON; an exception leaves the event or task pending. The campaign goal starts the prompt
@@ -518,8 +548,9 @@ class Analyzer:
     def _judge_guidance(self, p: dict) -> None:
         """Was the guidance delivered to this agent applied in its next proposals (none of the molecules or motif it
         warns against), and effective in their outcome (no recomputation of those molecules, no new failure of the
-        class it is about)? Judged once per guidance and agent, on the first attempt whose proposals came after the
-        delivery; recorded as an APPLIED_IN edge."""
+        class it is about)? Judged once per guidance, agent and delivery round, on the first attempt whose proposals
+        came after the delivery; recorded as an APPLIED_IN edge. Not applied or not effective: the problem persists,
+        so the guidance is delivered again (a reminder opens the next round)."""
         a = self.s.get(p.get("entry", ""))
         if a is None or not a.data.get("proposed") or a.data.get("proposed_at") is None:
             return                               # no proposals in this iteration: nothing to judge yet
@@ -527,9 +558,9 @@ class Analyzer:
         part = [self.s.get(e["source"]) for e in self.g.incoming(a.id, ["PART_OF"])]
         part = [e for e in part if e is not None and e.created_at >= a.data["proposed_at"]]   # outcome of the proposals
         for g in self.s.all_guidance():
-            first = min((d["t"] for d in g.delivered if d["agent"] == agent), default=None)
-            if first is None or first > a.data["proposed_at"] or any(
-                    e["props"].get("agent") == agent for e in self.g.outgoing(g.id, ["APPLIED_IN"])):
+            rnd = g.round_for(agent)             # judged once per delivery round
+            first = min((d["t"] for d in g.deliveries(agent, rnd)), default=None)
+            if first is None or first > a.data["proposed_at"] or self._judged(g.id, agent, rnd):
                 continue
             if g.check.get("goal_drift"):
                 continue                         # judged when the LLM has read this attempt (_task_goal_check)
@@ -546,7 +577,9 @@ class Analyzer:
                     # one motif that no longer prevents the class (the failing motif changed) is not effective
                     refailed = [e for e in part if e.kind == "failure" and e.data["failure_class"] == fclass]
                     effective = not recomputed and not refailed
-            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=agent, applied=applied, effective=effective)
+            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=agent, applied=applied, effective=effective, round=rnd)
+            if applied is False or effective is False:      # the problem persists: the guidance is delivered again
+                self._remind(g.id, agent, "not applied" if applied is False else "not effective")
             if effective is False:
                 for edge in self.g.outgoing(g.id, ["APPLIES"]):
                     if edge["target"].startswith("m4:"):
@@ -647,14 +680,16 @@ class Analyzer:
         if a.data.get("proposed_at") is None:
             return
         for g in self.s.all_guidance():
-            first = min((d["t"] for d in g.delivered if d["agent"] == a.author), default=None)
-            if not g.check.get("goal_drift") or first is None or first > a.data["proposed_at"] or any(
-                    e["props"].get("agent") == a.author for e in self.g.outgoing(g.id, ["APPLIED_IN"])):
+            rnd = g.round_for(a.author)
+            first = min((d["t"] for d in g.deliveries(a.author, rnd)), default=None)
+            if not g.check.get("goal_drift") or first is None or first > a.data["proposed_at"] or self._judged(
+                    g.id, a.author, rnd):
                 continue
             before, after = self.s.get(g.check["goal_drift"]), self._score(a)
             before = self._score(before) if before is not None else None
             effective = None if drift or before is None or after is None else after > before
-            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=a.author, applied=not drift, effective=effective)
+            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=a.author, applied=not drift, effective=effective,
+                        round=rnd)
 
     def _task_advise(self, p: dict) -> None:
         last = [e for e in (self.s.get(i) for i in p["attempts"]) if e is not None]

@@ -613,7 +613,7 @@ def test_goal_drift_needs_a_quote_from_the_agent_and_is_judged_on_the_next_itera
     _iteration(a1, [("CCCCO", 13.0)], "Plan: propose molecules with a higher ionization energy.")
     drain(an)
     judged = [e["props"] for e in s.graph.outgoing(gs[0].id, ["APPLIED_IN"])]
-    assert judged == [{"agent": "a1", "applied": True, "effective": True}]
+    assert judged == [{"agent": "a1", "applied": True, "effective": True, "round": 1}]
 
 
 def test_a_drift_whose_quote_is_not_in_the_agent_text_is_not_kept():

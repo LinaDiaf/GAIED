@@ -24,12 +24,12 @@ import re
 import time
 import uuid
 
-from . import chem, retrieval
+from . import chem, dedup, retrieval
 from .config import Config
 from .domain import DOMAIN
 from .embeddings import Embedder
 from .goal import ranked, score
-from .schema import EPISTEMIC_STATUS, ProvRef, attempt, failure, knowledge, result
+from .schema import EPISTEMIC_STATUS, Entry, Guidance, ProvRef, attempt, failure, knowledge, molecule_node, result
 from .store import MemoryStore
 
 log = logging.getLogger("pgmem.agent")
@@ -73,6 +73,8 @@ class MemoryClient:
     def __init__(self, store: MemoryStore, cfg: Config, agent: str) -> None:
         self.s, self.cfg, self.agent = store, cfg, agent
         self.emb = Embedder(store, cfg.embed_model, cfg.embed_url) if "semantic" in cfg.channels else None
+        # paraphrased statements are found with the same embedding model, whether or not retrieval uses it
+        self._dedup_emb = self.emb or (Embedder(store, cfg.embed_model, cfg.embed_url) if cfg.claim_dedup else None)
         self.seed = agent.split("#")[0]          # GAIED names an agent after its seed molecule
         self.best: float | None = None          # this agent's best value, to describe each attempt's outcome
         self.iteration = 0
@@ -238,25 +240,57 @@ class MemoryClient:
         if not stmt:
             return None
         status = it.get("epistemic_status") if it.get("epistemic_status") in EPISTEMIC_STATUS else "hypothesis"
-        kid, _ = self.s.publish(knowledge(stmt, status, self.agent, scope=str(it.get("scope", "")),
-                                          uncertainty=str(it.get("uncertainty", "")), prov_refs=prov_refs,
-                                          campaign_id=self.cfg.campaign_id), PRODUCER, announce=False)
         cited = {"SUPPORTED_BY": it.get("supporting_molecules"), "CONTRADICTED_BY": it.get("contradicting_molecules"),
                  "EXPLAINS": it.get("explains_molecules")}
-        about = set(DOMAIN.entities_in(stmt))
+        evidence = []                       # the agent's citations of its evidence: proposed, not checked
         for rel, mols in cited.items():
             for m in mols if isinstance(mols, list) else []:
                 key = chem.canonical(str(m))
                 found = self.s.by_key("results", key)[:1] or self.s.by_key("failures", key)[:1]
-                for e in found:             # the agent's citation of its evidence: proposed, not checked
-                    self.s.link(kid, e.id, rel, self.agent, "llm")
-                    about.add(key)
+                evidence += [(rel, e.id, key) for e in found]
+        about = {k for k in set(DOMAIN.entities_in(stmt)) | {key for _, _, key in evidence} if DOMAIN.valid(k)}
+        k = knowledge(stmt, status, self.agent, scope=str(it.get("scope", "")),
+                      uncertainty=str(it.get("uncertainty", "")), prov_refs=prov_refs, campaign_id=self.cfg.campaign_id)
+        same, sim = self._paraphrase_of(stmt, status, about)
+        if same is not None:                # merged into the team's statement: its history keeps this wording
+            kid, _ = self.s.publish(k, PRODUCER, announce=False, same_as=same, similarity=round(sim, 4))
+        else:
+            kid, _ = self.s.publish(k, PRODUCER, announce=False)
+        for rel, eid, _ in evidence:
+            self.s.link(kid, eid, rel, self.agent, "llm")
         for key in about:
             if DOMAIN.valid(key):
                 self.s.link(kid, self.s.molecule(key), "ABOUT", self.agent)
         for motif in DOMAIN.motifs_named_in(stmt):
             self.s.link(kid, self.s.motif(motif), "ABOUT", self.agent)
         return kid
+
+    def _paraphrase_of(self, stmt: str, status: str, about: set[str]) -> tuple[Entry | None, float]:
+        """The team's statement this one restates in other words (pgmem/dedup.py), and their similarity. Candidates:
+        the statements about the same molecules (through the graph), or the recent ones when it names none."""
+        if not self.cfg.claim_dedup or self._dedup_emb is None:
+            return None, 0.0
+        if about:
+            ids = {e["source"] for m in about for e in self.s.graph.incoming(molecule_node(m), ["ABOUT"])
+                   if e["source"].startswith("m3:")}
+            cands = [c for c in (self.s.get(i) for i in ids) if c is not None]
+        else:
+            cands = self.s.recent("claims", 200)
+        cache: dict[str, list | None] = {}
+
+        def embed(text: str):
+            if text not in cache:
+                cache[text] = self._dedup_emb.query(text)
+            return cache[text]
+        new = {"text": stmt, "status": status, "molecules": about, "motifs": DOMAIN.motifs_named_in(stmt)}
+        best = (None, 0.0)
+        for c in cands:
+            old = {"text": c.text, "status": c.data.get("epistemic_status"), "motifs": DOMAIN.motifs_named_in(c.text),
+                   "molecules": set(self.s.molecules_of(c.id))}
+            sim = dedup.same_claim(new, old, embed, self.cfg.claim_similarity)
+            if sim is not None and sim > best[1]:
+                best = (c, sim)
+        return best
 
     # ------------------------------------------------------------------ planning, critique, revision
     def task_query(self, text: str, molecules: list[str] | None = None) -> retrieval.Query:
@@ -300,7 +334,7 @@ class MemoryClient:
             gs = self.s.pending_guidance(self.agent)
             if gs:
                 parts.append("Guidance from the analysis agent:\n" + "\n".join(
-                    f"- {g.message} [{g.epistemic_status}]" for g in gs))
+                    f"- {_reminder(g, self.agent)}{g.message} [{g.epistemic_status}]" for g in gs))
                 for g in gs:
                     self.s.mark_delivered(g.id, self.agent, node)
         return ("\n\nSHARED MEMORY\n" + "\n\n".join(parts)) if parts else ""
@@ -346,6 +380,15 @@ class MemoryClient:
             description="Ask the team's shared memory before deciding: results on a molecule and similar ones, "
                         "failures, knowledge with its verdict, procedures. Args: question (text), "
                         "smiles (optional, the molecule you are considering).")
+
+
+def _reminder(g: Guidance, agent: str) -> str:
+    """The lead of guidance delivered again: which delivery it is and why."""
+    rnd = g.round_for(agent)
+    if rnd <= 1:
+        return ""
+    why = next((r["reason"] for r in reversed(g.reminders) if r["agent"] == agent and r["round"] == rnd), "")
+    return f"REMINDER (delivery {rnd}" + (f", {why}" if why else "") + "): "
 
 
 def _worth_showing(e) -> bool:

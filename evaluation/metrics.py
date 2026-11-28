@@ -191,9 +191,13 @@ def run_metrics(run_dir: str) -> dict:
     m["guidance_created"] = len(x.guidance)
     m["guidance_never_delivered"] = sum(1 for g in x.guidance if not g["delivered"])
     m["guidance_deliveries"] = sum(len({d["agent"] for d in g["delivered"]}) for g in x.guidance)
-    for k in ("applied", "effective"):
+    for k in ("applied", "effective"):              # judgements: one per guidance, agent and delivery round
         m[f"guidance_{k}"] = sum(1 for e in judged if e["props"].get(k) is True)
         m[f"guidance_not_{k}"] = sum(1 for e in judged if e["props"].get(k) is False)
+    # reminders: guidance delivered again (not applied, not effective, or the problem occurred again)
+    m["guidance_reminders"] = sum(1 for g in x.guidance for d in g["delivered"] if d.get("round", 1) > 1)
+    m["guidance_applied_after_reminder"] = sum(1 for e in judged if e["props"].get("round", 1) > 1
+                                               and e["props"].get("applied") is True)
     procs = x.of("M4")
     apps = [a for p in procs for g in x.sources(p["id"], "APPLIES") for a in x.out[g] if a["type"] == "APPLIED_IN"]
     m.update({"procedures": len(procs), "procedure_motifs": len({p["data"].get("motif") for p in procs}),
@@ -218,6 +222,8 @@ def run_metrics(run_dir: str) -> dict:
             flagged.update(x.targets(d["id"], "DIAGNOSED_FROM"))
     on_corrupted = [e for e in x.of("M3") if set(x.targets(e["id"], "SUPPORTED_BY")) & m1_corrupted]
     m["statements"] = len(x.of("M3"))
+    m["statements_paraphrases_merged"] = sum(1 for e in x.of("M3") for h in e.get("history", [])
+                                             if h.get("change") == "merged paraphrase")
     m["statements_on_corrupted_results"] = len(on_corrupted)
     m["statements_on_corrupted_flagged"] = sum(1 for e in on_corrupted if e["id"] in flagged)
     m["indirectly_flagged"] = len(indirect)
@@ -416,6 +422,7 @@ def guidance_by_rule(x: Export) -> dict:
         c, judged = out[rule], [e for e in x.out[g["id"]] if e["type"] == "APPLIED_IN"]
         c["created"] += 1
         c["delivered"] += len({d["agent"] for d in g["delivered"]})
+        c["reminders"] += sum(1 for d in g["delivered"] if d.get("round", 1) > 1)
         for k in ("applied", "effective"):
             c[k] += sum(1 for e in judged if e["props"].get(k) is True)
             c[f"not_{k}"] += sum(1 for e in judged if e["props"].get(k) is False)
@@ -457,6 +464,8 @@ MEMORY_COLUMNS = [
     ("applied", "guidance_applied"),
     ("not applied", "guidance_not_applied"), ("effective", "guidance_effective"),
     ("not effective", "guidance_not_effective"),
+    ("reminders (applied after)", ("guidance_reminders", "guidance_applied_after_reminder")),
+    ("paraphrased statements merged", "statements_paraphrases_merged"),
     ("procedures (motifs)", ("procedures", "procedure_motifs")), ("procedure effective / not", (
         "procedure_effective", "procedure_not_effective")),
 ]
