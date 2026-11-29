@@ -44,12 +44,12 @@ from collections import Counter
 
 import redis
 
-from . import verification
+from . import policy, verification
 from .config import Config
 from .domain import DOMAIN
 from .goal import quoted_in, ranked, score
 from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTION, AnalysisLLM
-from .provenance import ProvenanceIndex, as_dict, entity_of, is_computation, make_source
+from .provenance import ProvenanceIndex, as_dict, brief, duration_of, entity_of, is_computation, make_source
 from .retrieval import describe, procedure_history, unreliable
 from .schema import Entry, Guidance, diagnosis, entity_node, feature_node, procedure
 from .store import MemoryStore
@@ -160,7 +160,8 @@ class Analyzer:
         interventions are measured). Without the "memory" source (ablation) only the judgement runs."""
         rules = "memory" in self.cfg.analysis_sources
         handlers = {"result": [self._on_result], "failure": [self._on_failure], "knowledge": [self._on_knowledge],
-                    "proposals": [self._on_proposals], "attempt": [self._on_attempt]}
+                    "proposals": [self._on_proposals], "attempt": [self._on_attempt],
+                    "preflight": [self._on_preflight]}
         if event == "attempt":
             self._judge_guidance(p)
         for handler in handlers.get(event, []) if rules else []:
@@ -178,7 +179,13 @@ class Analyzer:
         did = self._fired(rule, key)
         new = did is None
         if new:
-            did, _ = self.s.add(diagnosis(rule, key, text, problem_type, status, ME, context, prov_refs,
+            ctx = dict(context or {})            # how serious it is and what to do (pgmem/policy.py)
+            rests = any(isinstance(d, dict) and str(d.get("node", "")).startswith(("m3:", "m4:"))
+                        for d in ctx.get("affected") or [])
+            ctx["severity"], ctx["action"] = policy.stamp(rule, escalated=rests)
+            if chain := self._chain(prov_refs):  # where in the execution it happened
+                ctx["provenance_chain"] = chain
+            did, _ = self.s.add(diagnosis(rule, key, text, problem_type, status, ME, ctx, prov_refs,
                                           self.cfg.campaign_id))
             self.s.r.hset(self.s._k("analyzer", "fired"), f"{rule}|{key}", did)
             if about is None and DOMAIN.valid(key) and self.s.exists(entity_node(key)):
@@ -190,12 +197,25 @@ class Analyzer:
                 self.s.link(did, node, "DIAGNOSED_FROM", ME)
         return did, new
 
+    def _guidance_policy(self, applies: list[str]) -> tuple[str, str]:
+        """(severity, action) of a guidance: those of the diagnoses it applies (the most severe), else those of a
+        guidance that applies a procedure."""
+        found = [(e.data["context"]["severity"], e.data["context"]["action"]) for e in
+                 (self.s.get(n) for n in applies if n.startswith("m2:")) if e is not None and e.kind == "diagnosis"
+                 and e.data.get("context", {}).get("severity")]
+        if not found:
+            return policy.stamp("procedure_guidance")
+        return max(found, key=lambda sa: policy.SEVERITIES.index(sa[0]))
+
     def _guide(self, message: str, problem_type: str | None, status: str, applies: list[str], target: str = "*",
                check: dict | None = None) -> str | None:
-        """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES)."""
+        """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES). Its check
+        carries the severity and the action of what it applies."""
         if not self.cfg.guidance:
             return None
-        gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}))
+        severity, action = self._guidance_policy(applies)
+        gid = self.s.add_guidance(Guidance(message, problem_type, status, target,
+                                           {**(check or {}), "severity": severity, "action": action}))
         for node in applies:
             if node.startswith(("m2:", "m4:")):
                 self.s.link(gid, node, "APPLIES", ME)
@@ -241,6 +261,15 @@ class Analyzer:
         return "; ".join(f"{'directly' if d['depth'] == 1 else 'indirectly'}: {self._label(d['node'])[:140]}"
                          for d in items)
 
+    def _chain(self, prov_refs: list[dict] | None) -> list[dict]:
+        """Where a finding happened: the chain of Flowcept tasks (topmost ancestor to the task) of the first
+        reference the provenance window knows; empty when none is known (yet)."""
+        for ref in prov_refs or []:
+            tid = ref.get("task_id") if isinstance(ref, dict) else None
+            if tid and self.index.get(tid) is not None:
+                return self.index.path(tid)
+        return []
+
     # ================================================================== results
     def _on_result(self, p: dict) -> None:
         m1 = self.s.get(p["entry"])
@@ -263,10 +292,12 @@ class Analyzer:
         issues = DOMAIN.data_quality_issues(m1.data.get("value"), m1.data.get("conditions", {}))
         if issues:
             self._data_quality(m1, issues)
+        if out := policy.range_issues(m1.data.get("value")):       # outside the physical bounds of the quantity
+            self._data_quality(m1, out, "out_of_range_value")
         if self.cfg.structured:
             self._reverify(m1)
 
-    def _data_quality(self, m1: Entry, issues: list[str]) -> None:
+    def _data_quality(self, m1: Entry, issues: list[str], rule: str = "invalid_artifact") -> None:
         impact = self._impact(m1.id)
         downstream = [{"task_id": d["task_id"], "activity_id": d.get("activity_id")}
                       for r in m1.prov_refs if r.get("task_id") for d in self.index.downstream(r["task_id"])]
@@ -274,7 +305,7 @@ class Analyzer:
         text = f"Result {m1.text} is unreliable: {'; '.join(issues)}"
         if rests:
             text += f"; {len(rests)} statement(s) or procedure(s) rest on it"
-        did, new = self._diagnose("invalid_artifact", m1.id, text, "data_quality", "observation", [m1.id],
+        did, new = self._diagnose(rule, m1.id, text, "data_quality", "observation", [m1.id],
                                   m1.prov_refs, {"subject": m1.id, "issues": issues, "affected": impact,
                                                  "downstream_tasks": downstream},
                                   entity_node(m1.key) if self.s.exists(entity_node(m1.key)) else None)
@@ -304,6 +335,7 @@ class Analyzer:
         if f is None:
             return
         key, fclass, spelling = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
+        self._correlate_failure(f)
         same = [e for e in self.s.by_key("M2", key) if e.kind == "failure"]
         if len(same) > 1:                        # the same entity failed again
             confirmed = DOMAIN.confirm_cause(fclass, spelling)      # the reason, when the domain can check it
@@ -659,6 +691,13 @@ class Analyzer:
 
     # ================================================================== provenance records
     def _on_provenance(self, rec: dict) -> None:
+        self._on_provenance_rules(rec)
+        try:                                     # the behaviour detectors never stop the analysis agent
+            self._behaviour(rec)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("behaviour detectors skipped a record (%s: %s)", type(exc).__name__, exc)
+
+    def _on_provenance_rules(self, rec: dict) -> None:
         sub = rec.get("subtype")
         if is_computation(rec) and sub == "parsl_task":
             key = DOMAIN.canonical(entity_of(rec) or "")
@@ -677,9 +716,145 @@ class Analyzer:
         elif str(rec.get("status", "")) == "ERROR":
             self._diagnose("task_error", str(rec.get("activity_id")), f"Tasks {rec.get('activity_id')} ended in "
                            f"ERROR (first error: {str(rec.get('stderr'))[:200]})", "technical_failure",
-                           "observation", [], [{"task_id": rec.get("task_id"), "subtype": sub}])
+                           "observation", self._failures_of_task(rec.get("task_id")),
+                           [{"task_id": rec.get("task_id"), "subtype": sub}])
+
+    # ------------------------------------------------------------------ provenance <-> memory
+    def _failures_of_task(self, task_id: str | None) -> list[str]:
+        """The memory failures recorded for one Flowcept task (the same task id in their provenance references)."""
+        if not task_id:
+            return []
+        return [e.id for e in self.s.all("M2") if e.kind == "failure"
+                and any(r.get("task_id") == task_id for r in e.prov_refs)][:20]
+
+    def _correlate_failure(self, f: Entry) -> None:
+        """A memory failure whose Flowcept task ended in ERROR: the task_error diagnosis of that activity is
+        also based on this failure (the other direction is made when the provenance record arrives)."""
+        for ref in f.prov_refs:
+            rec = self.index.get(ref.get("task_id") or "")
+            if rec is not None and str(rec.get("status", "")) == "ERROR":
+                did = self._fired("task_error", str(rec.get("activity_id")))
+                if did:
+                    self.s.link(did, f.id, "DIAGNOSED_FROM", ME)
+
+    # ------------------------------------------------------------------ behaviour of the execution
+    def _behaviour(self, rec: dict) -> None:
+        """Detectors on the execution: stalled node cycles, retry storms, slow tasks."""
+        wf, sub = rec.get("workflow_id"), rec.get("subtype")
+        if sub == "langgraph_node" and wf:
+            self._detect_loop(wf)
+        elif sub == "llm_call" and wf:
+            self._detect_storm(wf)
+        if sub in ("tool_call", "parsl_task", "langgraph_node"):
+            self._detect_outlier(rec)
+
+    @staticmethod
+    def _primitive(cycle: list[str]) -> bool:
+        """A cycle that is not itself a shorter cycle repeated (a-b-a-b is the cycle a-b)."""
+        n = len(cycle)
+        return not any(n % d == 0 and cycle == cycle[:d] * (n // d) for d in range(1, n))
+
+    def _detect_loop(self, wf: str) -> None:
+        """A cycle of 1 to 3 nodes repeated PGMEM_LOOP_N times in a row without reaching a progress node
+        (simulate, conclude): the graph turns without computing or concluding. A full iteration contains a
+        progress node, so the normal repetition of iterations is no loop."""
+        nodes = self.index.nodes(wf)
+        seq, n, progress = [str(r.get("activity_id")) for r in nodes], policy.loop_n(), policy.progress_nodes()
+        for size in (1, 2, 3):
+            i = 0
+            while i + size * n <= len(seq):
+                cycle, reps = seq[i:i + size], 1
+                while seq[i + reps * size:i + (reps + 1) * size] == cycle:
+                    reps += 1
+                if reps >= n and self._primitive(cycle) and not set(cycle) & progress:
+                    refs = [{"task_id": r["task_id"], "subtype": "langgraph_node", "workflow_id": wf}
+                            for r in nodes[i:i + reps * size]][:20]
+                    self._diagnose("loop_detected", f"{wf}|{'>'.join(cycle)}",
+                                   f"Workflow {wf[:8]}: the node cycle {' -> '.join(cycle)} repeated {reps} times "
+                                   f"without reaching {' or '.join(sorted(progress))}", "workflow", "observation",
+                                   [], refs)
+                    i += reps * size
+                else:
+                    i += 1
+
+    def _detect_storm(self, wf: str) -> None:
+        """PGMEM_STORM_N (default: the first call and its TOOL_CALL_RETRIES retries) LLM calls in a row that asked
+        for tool calls and returned none in one workflow: the agent gave up (the per-call rule sees each call, this
+        sees the series)."""
+        streak: list[str] = []
+        for r in self.index.records():           # arrival order
+            if r.get("workflow_id") != wf or r.get("subtype") != "llm_call" or not as_dict(r.get("used")).get(
+                    "has_tools"):
+                continue
+            if as_dict(r.get("generated")).get("tool_calls"):
+                streak = []
+                continue
+            streak.append(r["task_id"])
+            if len(streak) >= policy.storm_n():
+                self._diagnose("retry_storm", f"{wf}|{streak[0]}", f"Workflow {wf[:8]}: {len(streak)} LLM calls in a "
+                               "row asked for tool calls and returned none", "workflow", "observation", [],
+                               [{"task_id": t, "subtype": "llm_call", "workflow_id": wf} for t in streak[:20]])
+
+    def _detect_outlier(self, rec: dict) -> None:
+        """A task much slower than the similar tasks seen before (modified z-score above 3.5, at least 5 similar
+        tasks). LLM calls are left out: their duration follows the prompt, not the activity."""
+        dur, sub, act = duration_of(rec), rec.get("subtype"), rec.get("activity_id")
+        if dur is None:
+            return
+        sample = [d for r in self.index.records() if r.get("subtype") == sub and r.get("activity_id") == act
+                  and r.get("task_id") != rec.get("task_id") and (d := duration_of(r)) is not None]
+        if policy.is_outlier(sample, dur):
+            typical = sorted(sample)[len(sample) // 2]
+            self._diagnose("duration_outlier", str(rec.get("task_id")), f"{sub} {act} took {dur:.1f} s, typically "
+                           f"{typical:.1f} s over {len(sample)} similar tasks", "workflow", "observation", [],
+                           [{"task_id": rec.get("task_id"), "subtype": sub, "workflow_id": rec.get("workflow_id")}])
+
+    def _on_preflight(self, p: dict) -> None:
+        """Pre-flight checks made by the workflow (pgmem/preflight.py): counted for the evaluation."""
+        if p.get("action") == "block":
+            self.s.r.hincrby(self.stats_key, "preflight_blocked", 1)
+        elif p.get("would_block"):
+            self.s.r.hincrby(self.stats_key, "preflight_warned", 1)      # warn mode: it would have blocked
+        elif p.get("warnings"):
+            self.s.r.hincrby(self.stats_key, "preflight_warnings", 1)
 
     # ================================================================== post-execution report
+    def _finding(self, e: Entry) -> dict:
+        """One diagnosis for the report: what, how serious, what to do, on what evidence, where, and why."""
+        ctx = e.data.get("context") or {}
+        rule = e.data["rule"]
+        severity, action = ctx.get("severity"), ctx.get("action")
+        if not severity:                          # a diagnosis written before the policy existed
+            severity, action = policy.stamp(rule)
+        affected = [d["node"] for d in ctx.get("affected") or [] if isinstance(d, dict) and "node" in d]
+        tasks = [d.get("task_id") for d in ctx.get("downstream_tasks") or [] if isinstance(d, dict)]
+        tasks += [r["task_id"] for r in e.prov_refs if isinstance(r, dict) and r.get("task_id")]
+        return {"id": e.id, "rule": rule, "text": e.text, "problem_type": e.data["problem_type"],
+                "epistemic_status": e.data["epistemic_status"], "severity": severity, "action": action,
+                "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"])),
+                "evidence": [x["target"] for x in self.g.outgoing(e.id, ["DIAGNOSED_FROM"])][:20],
+                "affected_nodes": affected, "affected_tasks": list(dict.fromkeys(t for t in tasks if t))[:20],
+                "provenance_chain": self._chain(e.prov_refs) or ctx.get("provenance_chain", []),
+                "root_cause": self._root_cause(e)}
+
+    def _root_cause(self, e: Entry) -> str | None:
+        """The proposed or confirmed cause of a finding, when there is one: the explanation of a failure pattern, or
+        the cause a deterministic check confirmed."""
+        rule = e.data["rule"]
+        if rule == "recurring_failure":
+            xid = self._fired("failure_explanation", e.key)
+            x = self.s.get(xid) if xid else None
+            return x.text if x is not None else None
+        if rule == "repeated_failure" and e.data["epistemic_status"] == "explanation":
+            return e.text
+        return None
+
+    def _tree_stats(self, records: list[dict]) -> dict:
+        trees = self.index.tree(self.cfg.campaign_id)
+        return {"workflows": len(trees), "tasks": len(records),
+                "by_subtype": dict(Counter(r.get("subtype") for r in records)),
+                "max_depth": max((_tree_depth(t) for t in trees), default=0)}
+
     def post_execution(self) -> dict:
         """After a run: provenance summary (Flowcept's own analysis functions), findings, procedures with their
         history, guidance outcomes, strategy, coordination and the size of the memory graph."""
@@ -701,10 +876,15 @@ class Analyzer:
         per_entity = Counter(DOMAIN.canonical(entity_of(r) or "") for r in comps)
         report["computations"] = {"total": len(comps), "distinct_entities": len(per_entity),
                                   "redundant": sum(n - 1 for n in per_entity.values() if n > 1)}
-        report["findings"] = [{"id": e.id, "rule": e.data["rule"], "text": e.text,
-                               "problem_type": e.data["problem_type"], "epistemic_status": e.data["epistemic_status"],
-                               "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"]))}
-                              for e in self.s.all("M2") if e.kind == "diagnosis"]
+        report["findings"] = [self._finding(e) for e in self.s.all("M2") if e.kind == "diagnosis"]
+        report["severity_summary"] = {s: sum(1 for f in report["findings"] if f["severity"] == s)
+                                      for s in reversed(policy.SEVERITIES)}
+        report["action_summary"] = {a: sum(1 for f in report["findings"] if f["action"] == a)
+                                    for a in policy.ACTIONS}
+        report["provenance_tree"] = self._tree_stats(records)
+        stats = self.s.r.hgetall(self.stats_key)
+        report["preflight"] = {k: int(stats.get(k, 0)) for k in ("preflight_blocked", "preflight_warned",
+                                                                  "preflight_warnings")}
         report["procedures"] = [{"id": e.id, "text": e.text, "history": procedure_history(self.s, e.id)}
                                 for e in self.s.all("M4")]
         judged = [x for g in self.s.all_guidance() for x in self.g.outgoing(g.id, ["APPLIED_IN"])]
@@ -724,6 +904,10 @@ class Analyzer:
         return report
 
 
+def _tree_depth(node: dict) -> int:
+    return 1 + max((_tree_depth(c) for c in node.get("children", [])), default=0)
+
+
 def write_report(report: dict, out_dir: str) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"analysis_{int(time.time())}.json")
@@ -732,9 +916,21 @@ def write_report(report: dict, out_dir: str) -> str:
     lines = [f"# Post-execution analysis ({report.get('namespace')})", "",
              f"- memory: {report.get('memory')}", f"- edges: {report.get('edges')}",
              f"- computations: {report.get('computations')}", f"- coordination: {report.get('coordination')}",
-             f"- guidance: {report.get('guidance')}", f"- strategy: {report.get('strategy')}", "", "## Findings", ""]
-    lines += [f"- [{f['problem_type']} / {f['epistemic_status']}] {f['text']} (based on {f['based_on']})"
-              for f in report.get("findings", [])]
+             f"- guidance: {report.get('guidance')}", f"- strategy: {report.get('strategy')}",
+             f"- severity: {report.get('severity_summary')}", f"- actions: {report.get('action_summary')}",
+             f"- provenance: {report.get('provenance_tree')}", f"- pre-flight: {report.get('preflight')}", "",
+             "## Findings (most severe first)", ""]
+    order = {s: i for i, s in enumerate(reversed(policy.SEVERITIES))}
+    for f in sorted(report.get("findings", []), key=lambda f: order.get(f.get("severity"), 9)):
+        lines.append(f"- **{f.get('severity', '?')} / {f.get('action', '?')}** [{f['problem_type']} / "
+                     f"{f['epistemic_status']}] {f['text']} (based on {f['based_on']})")
+        if f.get("root_cause"):
+            lines.append(f"  - cause: {f['root_cause']}")
+        if f.get("provenance_chain"):
+            lines.append("  - where: " + " > ".join(str(c.get("activity_id") or c.get("subtype"))
+                                                    for c in f["provenance_chain"]))
+        if f.get("affected_nodes") or f.get("affected_tasks"):
+            lines.append(f"  - affected: {len(f['affected_nodes'])} node(s), {len(f['affected_tasks'])} task(s)")
     lines += ["", "## Procedures", ""] + [f"- {p['text']}: {p['history']}" for p in report.get("procedures", [])]
     with open(path[:-5] + ".md", "w") as fh:
         fh.write("\n".join(lines) + "\n")

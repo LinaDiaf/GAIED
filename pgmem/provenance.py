@@ -14,7 +14,7 @@ import glob
 import json
 import os
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 
 from .domain import DOMAIN
 
@@ -53,6 +53,22 @@ def is_computation(rec: dict) -> bool:
     """A computation of the domain's quantity (its tool call or its task)."""
     return DOMAIN.computation is not None and rec.get("activity_id") == DOMAIN.computation \
         and rec.get("subtype") in ("tool_call", "parsl_task")
+
+
+def duration_of(rec: dict) -> float | None:
+    """Seconds a task took: ended_at - started_at, else the elapsed time an LLM call records in its metadata."""
+    start, end = as_float(rec.get("started_at")), as_float(rec.get("ended_at"))
+    if start is not None and end is not None and end >= start:
+        return end - start
+    ms = as_float(as_dict(rec.get("custom_metadata")).get("elapsed_ms"))
+    return ms / 1000.0 if ms is not None else None
+
+
+def brief(rec: dict) -> dict:
+    """The few fields of a record that identify it in a chain, a tree or a report."""
+    out = {"task_id": rec.get("task_id"), "subtype": rec.get("subtype"), "activity_id": rec.get("activity_id"),
+           "status": rec.get("status"), "workflow_id": rec.get("workflow_id")}
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def is_relevant(rec: dict) -> bool:
@@ -108,6 +124,63 @@ class ProvenanceIndex:
                     and (as_float(r.get("started_at")) or 0.0) >= end):
                 out[r["task_id"]] = r
         return sorted(out.values(), key=lambda r: as_float(r.get("started_at")) or 0.0)
+
+    # ------------------------------------------------------------------ hierarchy
+    def path(self, task_id: str) -> list[dict]:
+        """The chain from the topmost known ancestor down to the task (through parent_task_id), as brief dicts.
+        A parent that is not in the window ends the chain."""
+        chain, cur, seen = [], self.get(task_id), set()
+        while cur is not None and cur.get("task_id") not in seen and len(chain) < 20:
+            seen.add(cur.get("task_id"))
+            chain.append(cur)
+            cur = self.get(cur.get("parent_task_id") or "")
+        return [brief(r) for r in reversed(chain)]
+
+    def nodes(self, workflow_id: str) -> list[dict]:
+        """The LangGraph node records of one workflow, in the order they started."""
+        nodes = [r for r in self.records() if r.get("workflow_id") == workflow_id
+                 and r.get("subtype") == "langgraph_node"]
+        return sorted(nodes, key=lambda r: as_float(r.get("started_at")) or 0.0)
+
+    def sequence(self, workflow_id: str) -> list[str]:
+        """The names of the LangGraph nodes of one workflow, in the order they started."""
+        return [str(r.get("activity_id")) for r in self.nodes(workflow_id)]
+
+    def tree(self, campaign_id: str | None = None) -> list[dict]:
+        """The execution as a hierarchy: workflow -> graph run (the shared parent of the LangGraph nodes) -> node ->
+        tool call / computation. A record whose parent is not in the window is placed under its workflow (or under
+        a graph run that groups the records of the same missing parent); records without a time (LLM calls) come
+        after those with one, in the order they arrived. Each node: brief fields, duration_s, children."""
+        recs = [r for r in self.records() if campaign_id is None or r.get("campaign_id") in (None, campaign_id)]
+        ids = {r["task_id"] for r in recs}
+        order = {r["task_id"]: i for i, r in enumerate(recs)}
+
+        def sort_key(r: dict) -> tuple:
+            t = as_float(r.get("started_at"))
+            return (0, t, order[r["task_id"]]) if t is not None else (1, 0.0, order[r["task_id"]])
+
+        kids: dict[str, list[dict]] = defaultdict(list)
+        tops: dict[tuple, list[dict]] = defaultdict(list)
+        for r in recs:
+            parent = r.get("parent_task_id")
+            if parent in ids and parent != r["task_id"]:
+                kids[parent].append(r)
+            else:
+                tops[(r.get("workflow_id"), parent)].append(r)
+
+        def node(r: dict, seen: frozenset) -> dict:
+            d = {**brief(r), "duration_s": duration_of(r), "children": []}
+            if r["task_id"] not in seen:
+                d["children"] = [node(c, seen | {r["task_id"]}) for c in sorted(kids[r["task_id"]], key=sort_key)]
+            return {k: v for k, v in d.items() if v is not None}
+
+        workflows: dict = {}
+        for (wf, parent), rs in tops.items():
+            w = workflows.setdefault(wf, {"task_id": wf, "subtype": "workflow", "workflow_id": wf, "children": []})
+            items = [node(r, frozenset()) for r in sorted(rs, key=sort_key)]
+            w["children"].extend(items if parent is None else
+                                 [{"task_id": parent, "subtype": "graph_run", "workflow_id": wf, "children": items}])
+        return list(workflows.values())
 
 
 class JsonlProvenance:
