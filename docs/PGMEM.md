@@ -172,7 +172,11 @@ cover statements about one entity and generalizations alike:
 | comparison | "X has a higher IE than Y"; "CF3 molecules are higher than nitriles" | V(X) - V(Y), undecided within the margin (domain: 0.01 eV); with a group, a one-sample t (group against an entity) or Welch's t (two groups) |
 | feature effect | "a nitrile increases the IE" | Welch's t between entities with and without the feature |
 
-Every t test is decided at \|t\| >= 2 with at least 2 entities per group. The design follows hypothesis-validation
+Every t test needs at least 2 entities per group and is decided at the two-sided 5 % level of Student's t for its
+degrees of freedom (n - 1 for one sample, Welch-Satterthwaite for two groups, rounded down): 12.7 with 2 entities,
+4.30 with 3, about 2.8 for 3 against 3, so a group statement promoted with k = 3 rests on a clear difference. A
+statement is re-checked as results arrive: the 5 % is the level of each check, not of the campaign (repeated testing
+makes a false "supported" somewhat more likely; stated as a limitation). The design follows hypothesis-validation
 agents (POPPER, Huang et al., ICML 2025): the LLM translates, code runs the test, statistics decide, because LLM
 judgments alone are too liberal. A statement that fits no form is recorded as not checkable; the share of such
 statements is measured (`verdict_inconclusive` with `checkable` false).

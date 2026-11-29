@@ -146,3 +146,11 @@ The end-to-end test found two faults, fixed: the goal check read only the latest
 a check served late (LLM tasks wait until the analysis agent is idle) found the next iteration's text and waited until
 it gave up; the last 20 are now kept and each iteration is read with its own. And a molecule proposed again in a
 `tool_calling` answer was taken for the use of its unreliable result; tool calls are no longer read for consumption.
+
+## Statistical level of the group checks
+
+Group statements were decided at a fixed |t| >= 2, described as a 95 % level; with the few results a group has (k = 3
+for a promotion) the 5 % level needs a much larger t (4.30 for one group of 3, about 2.8 for 3 against 3), so |t| = 2
+accepted differences with a 12-30 % chance of being noise. Each t test is now decided at the two-sided 5 % critical
+value of Student's t for its degrees of freedom (n - 1, or Welch-Satterthwaite rounded down); the reason of a verdict
+gives t, the degrees of freedom and the value needed. Repeated checking as results arrive is stated as a limitation.

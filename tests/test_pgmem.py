@@ -424,16 +424,22 @@ def test_impact_follows_what_rests_on_a_result_over_several_hops():
 
 # ============================================================================== judge: verdicts
 def test_checks_are_deterministic_and_the_indexes_give_the_same_verdicts():
-    values = {"CCO": (9.0, "o1"), "CCC": (11.0, "o2"), "CC(F)(F)F": (12.0, "o3"), "OCC(F)(F)F": (12.4, "o4"),
-              "NCC(F)(F)F": (12.2, "o5"), "CCCC": (10.5, "o6")}
+    values = {"CCO": (10.0, "o1"), "CCC": (10.4, "o2"), "CC(F)(F)F": (12.0, "o3"), "OCC(F)(F)F": (12.4, "o4"),
+              "NCC(F)(F)F": (12.2, "o5"), "CCCC": (10.2, "o6")}
     dv = verification.DictView(values, {"CCCO"})
-    assert verification.check({"form": "value", "entity": "CCO", "value": 9.02}, dv)["verdict"] == "supported"
+    assert verification.check({"form": "value", "entity": "CCO", "value": 10.02}, dv)["verdict"] == "supported"
     assert verification.check({"form": "bound", "entity": "CCC", "relation": "below", "value": 10}, dv)[
         "verdict"] == "contradicted"
     assert verification.check({"form": "value", "entity": "CCCO", "value": 3.0}, dv)["verdict"] == "inconclusive"
     fe = {"form": "feature_effect", "feature": "trifluoromethyl", "direction": "increases"}
     r = verification.check(fe, dv)
-    assert r["verdict"] == "supported" and r["n"] == 3
+    assert r["verdict"] == "supported" and r["n"] == 3, r
+    # the same means with a spread group: t = 3.3 is not enough with about 2 degrees of freedom (the 5 % level of
+    # Student's t, not a fixed |t| >= 2)
+    spread = {**values, "CCO": (9.0, "o1"), "CCC": (11.0, "o2"), "CCCC": (10.5, "o6")}
+    weak = verification.check(fe, verification.DictView(spread, set()))
+    assert weak["verdict"] == "inconclusive" and "needs |t| >= 4.30" in weak["reason"], weak
+    assert [verification.t_critical(d) for d in (1, 2, 4.7, 30, 200)] == [12.706, 4.303, 2.776, 2.042, 1.96]
     cfg, s, _ = setup()
     sv = verification.StoreView(s)
     for k, (v, i) in values.items():

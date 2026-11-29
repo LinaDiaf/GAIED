@@ -12,9 +12,12 @@ the analysis agent). V(X) is the measured value of entity X; tolerance and margi
                                                        (two groups)
   feature_effect  "feature F increases / decreases V"  Welch's t between entities with and without F
 
-A subject is an entity or a group: the entities that have a feature ("feature:<name>"). Every t test is decided at
-|t| >= T_THRESHOLD with at least MIN_GROUP entities per group; a group statement is a generalization, which the
-analysis agent may promote to S4 when its verdict is supported with k entities per group.
+A subject is an entity or a group: the entities that have a feature ("feature:<name>"). Every t test needs at least
+MIN_GROUP entities per group and is decided at the two-sided 5 % level of Student's t for its degrees of freedom
+(n - 1 for one sample, Welch-Satterthwaite for two groups, rounded down): with few results a larger |t| is needed
+(12.7 with 2 entities, 4.30 with 3, about 2.8 for 3 against 3). A group statement is a generalization, which the
+analysis agent may promote to S4 when its verdict is supported with k entities per group. A statement is re-checked
+when new results arrive, so the level is that of each check, not of the whole campaign.
 
 Three verdicts: supported, contradicted, inconclusive (no checkable form, missing or unreliable results, no clear
 difference). Missing evidence never gives "contradicted". A verdict says whether the team's current results agree
@@ -36,8 +39,29 @@ from .domain import DOMAIN
 from .llm import EXTRACT_CLAIM
 from .schema import ANALYST, Node, judgment
 
-MIN_GROUP = 2                    # entities per group for a feature effect to be decided at all
-T_THRESHOLD = 2.0                # roughly a 95 % two-sided level
+MIN_GROUP = 2                    # entities per group for a group statement to be decided at all
+# two-sided 5 % critical values of Student's t by degrees of freedom (1-30); above 30, the normal value
+T_CRITICAL = (12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145,
+              2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048,
+              2.045, 2.042)
+
+
+def t_critical(df: float) -> float:
+    """The two-sided 5 % critical value for `df` degrees of freedom, rounded down (the stricter value)."""
+    if not math.isfinite(df):
+        return 1.96
+    d = int(math.floor(df + 1e-9))          # 4.0 computed as 3.9999... is 4
+    return math.inf if d < 1 else T_CRITICAL[d - 1] if d <= len(T_CRITICAL) else 1.96
+
+
+def _welch(sa: tuple[int, float, float], sb: tuple[int, float, float]) -> tuple[float, float]:
+    """Welch's t of mean(a) - mean(b) and its Welch-Satterthwaite degrees of freedom."""
+    (ma, va), (mb, vb) = _mean_var(sa), _mean_var(sb)
+    qa, qb = va / sa[0], vb / sb[0]
+    se = math.sqrt(qa + qb)
+    if se == 0:
+        return (math.copysign(math.inf, ma - mb) if ma != mb else 0.0), math.inf
+    return (ma - mb) / se, (qa + qb) ** 2 / (qa ** 2 / (sa[0] - 1) + qb ** 2 / (sb[0] - 1))
 FORMS = ("value", "bound", "comparison", "feature_effect")
 ALL = "__all__"
 
@@ -257,13 +281,12 @@ def check(form: dict, view, min_group: int = MIN_GROUP) -> dict:
         if n < min_group:
             return {"verdict": "inconclusive", "checkable": True, "evidence": [], "n": n,
                     "reason": f"{with_f[0]} result(s) with {feat}, {without[0]} without (need {min_group} each)"}
-        (ma, va), (mb, vb) = _mean_var(with_f), _mean_var(without)
+        ma, mb = _mean_var(with_f)[0], _mean_var(without)[0]
         diff = ma - mb
-        se = math.sqrt(va / with_f[0] + vb / without[0])
-        t = diff / se if se > 0 else (math.copysign(math.inf, diff) if diff else 0.0)
+        t, df = _welch(with_f, without)
         reason = (f"mean {_v(ma, 2)} with {feat} (n={with_f[0]}) vs {_v(mb, 2)} without (n={without[0]}), "
-                  f"t={t:.1f}")
-        if abs(t) < T_THRESHOLD:
+                  f"{_t_text(t, df)}")
+        if abs(t) < t_critical(df):
             return {"verdict": "inconclusive", "reason": reason + " (no clear difference)", "checkable": True,
                     "evidence": [], "n": n}
         return decided(diff > 0 if form["direction"] == "increases" else diff < 0, reason, view.evidence(feat), n)
@@ -275,15 +298,21 @@ def _group(view, subject: str) -> tuple[int, float, float]:
     return view.group_stats(subject[len(GROUP):])[0]
 
 
-def _t_one(st: tuple[int, float, float], v: float) -> float:
-    """One-sample t of a group's mean against a value."""
+def _t_one(st: tuple[int, float, float], v: float) -> tuple[float, float]:
+    """One-sample t of a group's mean against a value, and its degrees of freedom."""
     mean, var = _mean_var(st)
     se = math.sqrt(var / st[0])
-    return (mean - v) / se if se > 0 else (math.copysign(math.inf, mean - v) if mean != v else 0.0)
+    if se == 0:
+        return (math.copysign(math.inf, mean - v) if mean != v else 0.0), math.inf
+    return (mean - v) / se, st[0] - 1
+
+
+def _t_text(t: float, df: float) -> str:
+    return f"t={t:.1f}" + (f", df={df:.1f}, needs |t| >= {t_critical(df):.2f}" if math.isfinite(df) else "")
 
 
 def _check_groups(form: dict, view, min_group: int) -> dict:
-    """A bound or a comparison with a group on at least one side: a t test, decided at |t| >= T_THRESHOLD."""
+    """A bound or a comparison with a group on at least one side: a t test at the 5 % level."""
     def inconclusive(reason: str, n: int) -> dict:
         return {"verdict": "inconclusive", "reason": reason, "checkable": True, "evidence": [], "n": n}
 
@@ -299,9 +328,9 @@ def _check_groups(form: dict, view, min_group: int) -> dict:
         st, _, label = side(form["entity"])
         if st[0] < min_group:
             return inconclusive(f"{label}: need {min_group} results", st[0])
-        t, higher = _t_one(st, form["value"]), form["relation"] == "above"
+        (t, df), higher = _t_one(st, form["value"]), form["relation"] == "above"
         ids = view.evidence(form["entity"][len(GROUP):])
-        reason = f"{label} vs {_v(form['value'])}, t={t:.1f}"
+        reason = f"{label} vs {_v(form['value'])}, {_t_text(t, df)}"
     else:
         (sa, ca, la), (sb, cb, lb) = side(form["a"]), side(form["b"])
         n = min(x[0] for x in (sa, sb) if x is not None)
@@ -310,15 +339,16 @@ def _check_groups(form: dict, view, min_group: int) -> dict:
         if n < min_group:
             return inconclusive(f"{la} vs {lb}: need {min_group} results per group", n)
         if sa is not None and sb is not None:
-            (ma, va), (mb, vb) = _mean_var(sa), _mean_var(sb)
-            se = math.sqrt(va / sa[0] + vb / sb[0])
-            t = (ma - mb) / se if se > 0 else (math.copysign(math.inf, ma - mb) if ma != mb else 0.0)
+            t, df = _welch(sa, sb)
+        elif sa is not None:
+            t, df = _t_one(sa, cb)
         else:
-            t = _t_one(sa, cb) if sa is not None else -_t_one(sb, ca)
+            t, df = _t_one(sb, ca)
+            t = -t
         higher = form["relation"] == "higher"
         ids = [i for s in (form["a"], form["b"]) if is_group(s) for i in view.evidence(s[len(GROUP):])]
-        reason = f"{la} vs {lb}, t={t:.1f}"
-    if abs(t) < T_THRESHOLD:
+        reason = f"{la} vs {lb}, {_t_text(t, df)}"
+    if abs(t) < t_critical(df):
         return inconclusive(reason + " (no clear difference)", n if form["form"] == "comparison" else st[0])
     ok = t > 0 if higher else t < 0
     return {"verdict": "supported" if ok else "contradicted", "reason": reason, "checkable": True,
