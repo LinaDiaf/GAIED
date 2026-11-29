@@ -3,6 +3,16 @@
 Controlled evaluation of `pgmem` with GAIED as the case study. The design is in `evaluation/config.py`, the runner in
 `evaluation/run_series.py`, the metrics in `evaluation/metrics.py`.
 
+## The paper's question
+
+Does a provenance-grounded memory with code-verified knowledge let a team of agents learn from its own experience
+(`motif_failures`) without propagating wrong knowledge (`corrupted_results`)? `main` compares the original GAIED
+(`off`), a plain shared cache of results (`basic`) and pgmem (`full`) on these two scenarios. `summary.md` gives, per
+scenario, the results table (wasted computations, adaptation to the failing motif, integrity of knowledge built on
+corrupted results) and the mechanism table for `full` (guidance delivered, applied and effective; facts promoted and
+withdrawn; facts traced to Flowcept tasks; overhead of the analysis agent). The other conditions, scenarios and
+ablations stay available for reviewers' questions; they are not part of the main series.
+
 ## Conditions
 
 | | `off` | `basic` | `structured` | `full` |
@@ -92,8 +102,8 @@ the mean and the range. With few repetitions these are small samples: difference
 |---|---|---|---|
 | `smoke` | scripted | 4 scenarios × 12 conditions × 1 = 48 | check that everything runs (under a minute per run) |
 | `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs (a motif the model rarely proposes leaves nothing to learn) |
-| `pilot` | the configured model | 4 × 4 × 1 = 16 | check the scenarios with the real model |
-| `main` | the configured model | 4 × 4 × 5 = 80 | the paper's comparison |
+| `pilot` | the configured model | 2 × 3 × 1 = 6 | check the paper's scenarios with the real model |
+| `main` | the configured model | 2 × 3 × 5 = 30 | the paper's comparison: `motif_failures` and `corrupted_results`, conditions `off`, `basic`, `full` |
 | `ablations` | the configured model | 4 × 8 × 2 = 64 | contribution of each retrieval channel, on-demand access, consolidation, routing, graph depth, cross-source analysis |
 
 The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai`

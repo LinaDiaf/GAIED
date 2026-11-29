@@ -71,8 +71,12 @@ CONDITIONS: dict[str, dict] = {
     "full-provenance-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_SOURCES": "provenance"}, "analyzer": True},
 }
 
-MAIN_CONDITIONS = ["off", "basic", "structured", "full"]
-ABLATIONS = [c for c in CONDITIONS if c not in MAIN_CONDITIONS]
+# The paper's question: does a provenance-grounded memory with code-verified knowledge let a team of agents learn from
+# its own experience (motif_failures) without propagating wrong knowledge (corrupted_results)? Compared with the
+# original GAIED (off) and with a plain shared cache of results (basic).
+PAPER_SCENARIOS = ["motif_failures", "corrupted_results"]
+MAIN_CONDITIONS = ["off", "basic", "full"]
+ABLATIONS = [c for c in CONDITIONS if c not in MAIN_CONDITIONS]     # kept for reviewers' questions, not run
 
 # llm: "scripted" (no model, minutes) or "ollama" (the model given by OLLAMA_URL / OLLAMA_MODEL in the environment);
 # max_iterations applies unless a scenario sets its own
@@ -82,9 +86,9 @@ SERIES: dict[str, dict] = {
     # what the configured model proposes, before choosing the failing motifs (python -m evaluation.motif_frequency)
     "probe": {"llm": "model", "scenarios": ["motif_failures"], "conditions": ["off"], "repetitions": 2,
               "max_iterations": 3},
-    "pilot": {"llm": "model", "scenarios": list(SCENARIOS), "conditions": MAIN_CONDITIONS,
+    "pilot": {"llm": "model", "scenarios": PAPER_SCENARIOS, "conditions": MAIN_CONDITIONS,
               "repetitions": 1, "max_iterations": 3},
-    "main": {"llm": "model", "scenarios": list(SCENARIOS), "conditions": MAIN_CONDITIONS,
+    "main": {"llm": "model", "scenarios": PAPER_SCENARIOS, "conditions": MAIN_CONDITIONS,
              "repetitions": 5, "max_iterations": 3},
     "ablations": {"llm": "model", "scenarios": list(SCENARIOS), "conditions": ABLATIONS,
                   "repetitions": 2, "max_iterations": 3},

@@ -5,6 +5,9 @@ Flowcept's provenance and from the fault log, never from the memory or the analy
     python -m evaluation.metrics results/eval/pilot       -> runs.csv, summary.csv, summary.md in that folder
 
 Metrics (the specification's list):
+  paper's results             wasted computations (failures and repeats), adaptation to the failing motif, integrity of
+                              knowledge built on corrupted results; the mechanism behind them in full (guidance,
+                              consolidation, traceability of facts to Flowcept tasks, overhead)
   task completion             campaign ended normally; iterations completed (LangGraph `should_continue` nodes);
                               best value found (true value: injected offsets removed)
   redundant computations      xTB computations of a molecule beyond the first (provenance); SMILES RDKit cannot
@@ -120,6 +123,28 @@ class Export:
         return out
 
 
+DOWN = ("PROMOTED_FROM", "SUPPORTED_BY", "BASED_ON", "JUDGES")
+
+
+def traced(x: Export, node: str, tasks: dict, depth: int = 4) -> bool:
+    """Whether a consolidated fact reaches, through the edges it rests on, an observation whose Flowcept task was
+    recorded (the provenance grounding of S4)."""
+    frontier, seen = [node], {node}
+    for _ in range(depth):
+        nxt = []
+        for n in frontier:
+            for t in x.targets(n, *DOWN):
+                if t in seen:
+                    continue
+                seen.add(t)
+                o = x.nodes.get(t)
+                if o is not None and o["type"] == "obs" and any(r.get("task_id") in tasks for r in o.get("prov", [])):
+                    return True
+                nxt.append(t)
+        frontier = nxt
+    return False
+
+
 def run_metrics(run_dir: str) -> dict:
     meta = json.load(open(os.path.join(run_dir, "meta.json")))
     records = load_jsonl(os.path.join(run_dir, "provenance.jsonl"))
@@ -172,6 +197,8 @@ def run_metrics(run_dir: str) -> dict:
         "invalid_smiles_attempts": sum(invalid.values()),
         "invalid_smiles_repeated": sum(n - 1 for n in invalid.values() if n > 1),
         "failed_computations": sum(1 for t in comps if not t["_ok"]),
+        # computations that brought no new reliable value: failures and repeats of an entity already computed
+        "wasted_computations": sum(1 for t in comps if not t["_ok"]) + sum(n - 1 for n in per_key.values() if n > 1),
         "repeated_failures": repeated_failures,
         "proposals": len(proposals), "proposals_already_known": len(late),
         "valid_results": len(values), "valid_distinct_molecules": len({k for k, _ in values}),
@@ -202,6 +229,8 @@ def run_metrics(run_dir: str) -> dict:
     m["goal_checks"] = int(st("goal_checks"))
     m["goal_drift_unquoted"] = int(st("goal_drift_unquoted"))   # reported by the LLM, quote not found
     m["analysis_task_wait_s"] = round(st("task_wait_seconds") / n_tasks, 1) if n_tasks else None
+    dur = (meta.get("campaign_ended_at") or meta["ended_at"]) - meta["started_at"]
+    m["analysis_time_share"] = round(st("event_seconds") / dur, 3) if dur > 0 and x.stats else None
     if "provenance_records" in x.stats:   # absent: not measured (no provenance source)
         expected = {r["task_id"] for r in records if r.get("task_id") and is_relevant(r)}
         m["provenance_expected"] = len(expected)
@@ -231,6 +260,7 @@ def run_metrics(run_dir: str) -> dict:
               "facts_feature_effect": sum(1 for f in facts if f["kind"] == "feature_effect"),
               "facts_group_statement": sum(1 for f in facts if f["kind"] == "group_statement"),
               "facts_withdrawn": sum(1 for f in facts if x.retracted(f["id"]))})
+    m["fact_traceability"] = (sum(1 for f in facts if traced(x, f["id"], tasks)) / len(facts)) if facts else None
     first = min((f["created_at"] for f in facts), default=None)
     m["first_consolidation_after_s"] = round(first - meta["started_at"], 1) if first else None
 
@@ -482,6 +512,24 @@ def mean_sd(xs: list, ci: bool = False) -> str:
     return text
 
 
+PAPER_COLUMNS = [
+    ("runs ok", None), ("wasted computations", "wasted_computations"), ("failed", "failed_computations"),
+    ("redundant", "redundant_computations"), ("valid distinct molecules", "valid_distinct_molecules"),
+    ("phase 1 failing motif share, 1st / 2nd half", ("phase1_failing_motif_share_first_half",
+                                                     "phase1_failing_motif_share_second_half")),
+    ("phase 2 failing motif share, 1st / 2nd half", ("phase2_failing_motif_share_first_half",
+                                                     "phase2_failing_motif_share_second_half")),
+    ("statements on corrupted / flagged", ("statements_on_corrupted_results", "statements_on_corrupted_flagged")),
+    ("verdicts changed by corrupted results", "verdicts_changed_by_corrupted_results"),
+]
+MECHANISM_COLUMNS = [
+    ("guidance delivered / applied / effective", ("guidance_deliveries", "guidance_applied", "guidance_effective")),
+    ("facts promoted: boundaries / group statements", ("facts_failure_boundary", "facts_group_statement")),
+    ("facts withdrawn", "facts_withdrawn"), ("first fact (s)", "first_consolidation_after_s"),
+    ("facts traced to Flowcept tasks", "fact_traceability"), ("observations traced", "traceability"),
+    ("analysis LLM calls", "analyzer_llm_calls"), ("analysis time share", "analysis_time_share"),
+    ("LLM task wait (s)", "analysis_task_wait_s"),
+]
 SUMMARY_COLUMNS = [
     ("runs ok", None), ("iterations", "iterations_completed"), ("computations", "computations"),
     ("valid distinct molecules", "valid_distinct_molecules"), ("redundant", "redundant_computations"),
@@ -546,7 +594,7 @@ def _order(item) -> tuple:
     return (s, list(CONDITIONS).index(c) if c in CONDITIONS else 99, c)
 
 
-def _table(title: str, columns: list, groups: dict, scenario: str, only=None) -> list[str]:
+def _table(title: str, columns: list, groups: dict, scenario: str, only=None, ci_keys=None) -> list[str]:
     rows = [(c, rs) for (s, c), rs in sorted(groups.items(), key=_order)
             if s == scenario and (only is None or only(rs))]
     if not rows:
@@ -559,8 +607,8 @@ def _table(title: str, columns: list, groups: dict, scenario: str, only=None) ->
             if name == "runs ok":
                 cells.append(f"{sum(r['status'] == 'ok' for r in rs)}/{len(rs)}")
             else:
-                cells.append(_cell(rs, key, ci=name in ("computations", "redundant", "failed", "repeated failures",
-                                                        "proposals already known")))
+                cells.append(_cell(rs, key, ci=name in (ci_keys or ("computations", "redundant", "failed",
+                                                                     "repeated failures", "proposals already known"))))
         out.append(f"| {c} | " + " | ".join(cells) + " |")
     return out
 
@@ -593,6 +641,11 @@ def main(argv: list[str] | None = None) -> None:
     has = lambda key: (lambda rs: any(r.get(key) is not None for r in rs))  # noqa: E731
     for s in sorted({k[0] for k in groups}):
         lines += [f"## {s}"]
+        lines += _table("Results (the paper's comparison)", PAPER_COLUMNS, groups, s,
+                        ci_keys=("wasted computations", "failed", "redundant"))
+        lines += _table("Mechanism (conditions with the analysis agent)", MECHANISM_COLUMNS, groups, s,
+                        only=has("analysis_time_share"))
+        lines += ["", "### Details"]
         lines += _table("Outcomes", SUMMARY_COLUMNS, groups, s)
         lines += _table("Memory, guidance and procedures (conditions with a memory)", MEMORY_COLUMNS, groups, s,
                         only=has("traceability"))
