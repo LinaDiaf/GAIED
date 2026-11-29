@@ -21,7 +21,6 @@ Ablations of `full`:
 |---|---|
 | `full-no-graph` | the graph channel of retrieval |
 | `full-no-semantic` | the semantic (embedding) channel |
-| `full-no-chem` | the chemical-similarity channel |
 | `full-scheduled-only` | the `query_memory` tool: memory only at fixed points |
 | `full-direct-impact` | the analysis agent follows what rests on a node one step only (`PGMEM_ANALYSIS_DEPTH=1`) |
 | `full-memory-only` | the analysis agent does not read provenance |
@@ -29,7 +28,7 @@ Ablations of `full`:
 
 ## Scenarios
 
-Two agents per campaign. Faults are injected by `pgmem/faults.py`; the failure message is xTB's ordinary one and
+Two agents per campaign. Faults are injected by `evaluation/faults.py`; the failure message is xTB's ordinary one and
 nothing about the injection reaches the provenance or the memory, so agents and the analysis agent can only discover
 the patterns. Each computation and each fault is logged as ground truth.
 
@@ -68,7 +67,7 @@ Ground truth comes from Flowcept's provenance and the fault log, never from the 
 | Procedures | procedures and motifs; procedures justified by knowledge; judged, applied, effective, not effective; a procedure diagnosed as no longer effective |
 | Interventions | guidance delivered, applied, not applied, effective, not effective (`APPLIED_IN` edges), overall and by the rule that produced it |
 | Knowledge maintenance | statements resting on corrupted results and the share flagged; entries flagged through the graph (depth > 1); verdicts; statements contradicted by the true values; verdicts changed by corrupted results |
-| Retrieval | share of retrieved entries relevant to the task (scheduled and on demand); entries found by each channel. An entry is relevant when it is about one of the task's molecules, a similar one (Tanimoto >= 0.4), or a specific motif of them. A structural criterion, not an expert judgement |
+| Retrieval | share of retrieved entries relevant to the task (scheduled and on demand); entries found by each channel. An entry is relevant when it is about one of the task's molecules, a similar one (Tanimoto >= 0.4), or a specific motif of them. A structural criterion of the evaluation (chemistry), independent of the retrieval channels, not an expert judgement |
 | Memory use | questions asked to the memory; decisions preceded by a question |
 | Provenance | traceability (memory references resolving to a recorded task); coverage (records received online by the analysis agent / records recorded) |
 | Overhead | campaign duration; LLM calls of the agents and of the analysis agent; analysis time; how long the analysis agent's LLM tasks waited; guidance never delivered; memory size and edges (and those of origin `llm`) |

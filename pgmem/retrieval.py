@@ -2,16 +2,15 @@
 Hybrid retrieval from the memory graph, for the sections added to the agents' prompts (scheduled) and for the
 questions they ask themselves (query_memory, on demand).
 
-A query is the current task: its text, the molecules it is about (named in the text, the agent's seed and recent
-proposals) and the failure classes the agent met recently. Up to four channels rank the candidate entries of a
-category, each on its own (PGMEM_CHANNELS):
-  bm25      keyword search (BM25) over the entries' words: exact names, SMILES, error classes
+A query is the current task: its text, the entities it is about (named in the text, the agent's seed and recent
+proposals) and the failure classes the agent met recently. Three channels rank the candidate entries of a category,
+each on its own (PGMEM_CHANNELS):
+  bm25      keyword search (BM25) over the entries' words: exact identifiers, names, error classes
   semantic  embeddings (pgmem/embeddings.py), on the natural-language entries (M2, M3, M4)
-  chem      structural similarity (domain similarity: Tanimoto) between the task's molecules and the entry's
-  graph     the graph around the task's molecules: entries ABOUT one of them (distance 1), ABOUT one of their motifs
-            (2), ABOUT another molecule with one of their motifs (3)
+  graph     the graph around the task's entities: entries ABOUT one of them (distance 1), ABOUT one of their
+            features (2), ABOUT another entity with one of their features (3)
 The rankings are fused by Reciprocal Rank Fusion (score = sum over channels of 1 / (RRF_K + rank)): no weights to
-tune. Only the domain channel (chem) and the motif nodes of the graph are specific to chemistry.
+tune. No channel depends on the domain: what the graph knows of it (entities, features) comes from pgmem/domain.py.
 
 Retrieval is followed by completion: each entry is shown with its direct neighbors in the graph (describe()): the
 evidence and verdict of a statement, the warning on an unreliable result, the history of a procedure.
@@ -26,12 +25,11 @@ from dataclasses import dataclass, field
 from .domain import DOMAIN
 from .embeddings import Embedder, cosine
 from .graph import EVIDENCE
-from .schema import Entry, molecule_node, motif_node
+from .schema import Entry, entity_node, feature_node
 from .store import MemoryStore
 
 RRF_K = 60                      # the usual constant of Reciprocal Rank Fusion
 CHANNEL_DEPTH = 20              # entries each channel contributes to the fusion
-SIMILAR = 0.4                   # Tanimoto similarity from which two molecules are "similar" (applicability)
 _WORD = re.compile(r"[A-Za-z0-9_\-\[\]()=#@+\\/.]+")
 
 
@@ -42,21 +40,21 @@ def words(text: str) -> list[str]:
 @dataclass
 class Query:
     text: str = ""
-    molecules: list[str] = field(default_factory=list)
+    entities: list[str] = field(default_factory=list)
     failure_classes: set[str] = field(default_factory=set)
 
     @property
-    def motifs(self) -> set[str]:
-        return set().union(*(DOMAIN.motifs(m) for m in self.molecules)) if self.molecules else set()
+    def features(self) -> set[str]:
+        return set().union(*(DOMAIN.features(x) for x in self.entities)) if self.entities else set()
 
 
-def build_query(text: str = "", molecules: list[str] | None = None, failure_classes: set[str] | None = None) -> Query:
-    mols: list[str] = []
-    for m in list(molecules or []) + DOMAIN.entities_in(text):
-        k = DOMAIN.canonical(m)
-        if k and DOMAIN.valid(k) and k not in mols:
-            mols.append(k)
-    return Query(text=text, molecules=mols[:20], failure_classes=set(failure_classes or ()))
+def build_query(text: str = "", entities: list[str] | None = None, failure_classes: set[str] | None = None) -> Query:
+    found: list[str] = []
+    for x in list(entities or []) + DOMAIN.entities_in(text):
+        k = DOMAIN.canonical(x)
+        if k and DOMAIN.valid(k) and k not in found:
+            found.append(k)
+    return Query(text=text, entities=found[:20], failure_classes=set(failure_classes or ()))
 
 
 def _document(e: Entry) -> str:
@@ -67,7 +65,7 @@ def _document(e: Entry) -> str:
 
 # ---------------------------------------------------------------------------------------------- channels
 def bm25(q: Query, cands: list[Entry], k1: float = 1.5, b: float = 0.75) -> list[str]:
-    terms = set(words(q.text)) | {m.lower() for m in q.molecules}
+    terms = set(words(q.text)) | {x.lower() for x in q.entities}
     if not terms or not cands:
         return []
     docs = {e.id: words(_document(e)) for e in cands}
@@ -94,18 +92,6 @@ def semantic(q: Query, cands: list[Entry], emb: Embedder) -> list[str]:
     return sorted((i for i in scores if scores[i] > 0), key=lambda i: -scores[i])
 
 
-def chem_similarity(q: Query, cands: list[Entry], store: MemoryStore) -> list[str]:
-    if not q.molecules:
-        return []
-    scores = {}
-    for e in cands:
-        mols = store.molecules_of(e.id)
-        s = max((DOMAIN.similarity(a, m) for a in q.molecules for m in mols), default=0.0)
-        if s > 0:
-            scores[e.id] = s
-    return sorted(scores, key=lambda i: -scores[i])
-
-
 def graph_neighborhood(q: Query, cands: list[Entry], store: MemoryStore) -> list[str]:
     g, ids, dist = store.graph, {e.id for e in cands}, {}
 
@@ -113,13 +99,13 @@ def graph_neighborhood(q: Query, cands: list[Entry], store: MemoryStore) -> list
         for edge in g.incoming(node, ["ABOUT"]):
             if edge["source"] in ids and edge["source"] not in dist:
                 dist[edge["source"]] = d
-    for m in q.molecules:
-        reach(molecule_node(m), 1)
-    for motif in q.motifs:
-        reach(motif_node(motif), 2)
-    own = {molecule_node(m) for m in q.molecules}
-    for motif in q.motifs:
-        for edge in g.incoming(motif_node(motif), ["HAS_MOTIF"])[:50]:
+    for x in q.entities:
+        reach(entity_node(x), 1)
+    for f in q.features:
+        reach(feature_node(f), 2)
+    own = {entity_node(x) for x in q.entities}
+    for f in q.features:
+        for edge in g.incoming(feature_node(f), ["HAS_FEATURE"])[:50]:
             if edge["source"] not in own:
                 reach(edge["source"], 3)
     created = {e.id: e.created_at for e in cands}
@@ -138,8 +124,6 @@ def retrieve(store: MemoryStore, category: str, q: Query, limit: int, channels: 
         rankings["bm25"] = bm25(q, cands)
     if "semantic" in channels and emb is not None:
         rankings["semantic"] = semantic(q, cands, emb)
-    if "chem" in channels:
-        rankings["chem"] = chem_similarity(q, cands, store)
     if "graph" in channels:
         rankings["graph"] = graph_neighborhood(q, cands, store)
     fused: dict[str, float] = {}
@@ -154,19 +138,15 @@ def retrieve(store: MemoryStore, category: str, q: Query, limit: int, channels: 
 
 
 def applicable(proc: Entry, q: Query, store: MemoryStore) -> str | None:
-    """Why a procedure applies to the current task, or None. A procedure for a motif applies when the task's
-    molecules carry that motif or resemble the molecules it was derived from; a procedure for a failure class on
-    any molecule applies when the agent met that class recently."""
-    motif = proc.data.get("motif")
-    if motif is None:
+    """Why a procedure applies to the current task, or None. A procedure for a feature applies when the task's
+    entities have that feature; a procedure for a failure class on any entity applies when the agent met that class
+    recently."""
+    f = proc.data.get("feature")
+    if f is None:
         fc = proc.data.get("failure_class")
         return f"{fc} failures occurred recently" if fc in q.failure_classes else None
-    if motif in q.motifs:
-        return f"the molecules at hand have a {motif.replace('_', ' ')} group"
-    failed = [m for e in store.graph.outgoing(proc.id, ["DERIVED_FROM"]) for m in store.molecules_of(e["target"])]
-    sim = max((DOMAIN.similarity(a, b) for a in q.molecules for b in failed), default=0.0)
-    if sim >= SIMILAR:
-        return f"the molecules at hand resemble those that failed ({sim:.2f} similarity)"
+    if f in q.features:
+        return f"it is about {DOMAIN.with_feature(f)}, like the {DOMAIN.entities} at hand"
     return None
 
 
@@ -176,9 +156,11 @@ def task_of(e: Entry) -> str | None:
 
 
 def unreliable(store: MemoryStore, e: Entry) -> str | None:
-    """The data-quality problem of a result, if any: its own conditions, or the analysis agent's diagnosis."""
-    if e.data.get("conditions", {}).get("converged") is False:
-        return "geometry optimization did not converge"
+    """The data-quality problem of a result, if any: its own conditions (read by the domain), or the analysis
+    agent's diagnosis."""
+    issues = DOMAIN.data_quality_issues(e.data.get("value"), e.data.get("conditions", {}))
+    if issues:
+        return "; ".join(issues)
     for edge in store.graph.incoming(e.id, ["DIAGNOSED_FROM"]):
         d = store.get(edge["source"])
         if d is not None and d.data.get("problem_type") == "data_quality" and d.data.get("context", {}).get(

@@ -32,8 +32,8 @@ import statistics
 import sys
 from collections import Counter, defaultdict
 
-from pgmem import chem
-from pgmem.provenance import as_dict, as_float, is_relevant, smiles_of
+from domains import chemistry as chem
+from pgmem.provenance import as_dict, as_float, entity_of, is_relevant
 
 def load_jsonl(path: str) -> list[dict]:
     out = []
@@ -96,9 +96,9 @@ class Export:
                    for d in self.sources(m1["id"], "DIAGNOSED_FROM"))
 
     def keys_of(self, node: str) -> tuple[set, set]:
-        """Molecules and motifs an entry is ABOUT."""
+        """Molecules and functional groups (motifs) an entry is ABOUT."""
         about = self.targets(node, "ABOUT")
-        return {a[4:] for a in about if a.startswith("mol:")}, {a[6:] for a in about if a.startswith("motif:")}
+        return {a[4:] for a in about if a.startswith("ent:")}, {a[5:] for a in about if a.startswith("feat:")}
 
     def judged(self) -> list[dict]:
         return [e for e in self.edges if e["type"] == "APPLIED_IN"]
@@ -121,7 +121,7 @@ def run_metrics(run_dir: str) -> dict:
     comps = sorted([t for t in tasks.values() if t.get("activity_id") == "compute_ionization_energy"
                     and t.get("subtype") == "parsl_task"], key=lambda t: as_float(t.get("started_at")) or 0)
     for t in comps:
-        t["_key"] = chem.canonical(smiles_of(t) or "")
+        t["_key"] = chem.canonical(entity_of(t) or "")
         t["_ok"] = t.get("status") != "ERROR"
     per_key = Counter(t["_key"] for t in comps if chem.parses(t["_key"]))     # molecules that reached xTB
     invalid = Counter(t["_key"] for t in comps if not chem.parses(t["_key"]))
@@ -141,7 +141,7 @@ def run_metrics(run_dir: str) -> dict:
             ended[t["_key"]] = min(e, ended.get(t["_key"], e))
     proposals = [t for t in tasks.values() if t.get("subtype") == "tool_call"
                  and t.get("activity_id") == "compute_ionization_energy"]
-    late = [p for p in proposals if (k := chem.canonical(smiles_of(p) or "")) in ended
+    late = [p for p in proposals if (k := chem.canonical(entity_of(p) or "")) in ended
             and ended[k] < (as_float(p.get("started_at")) or 0)]
     n_agents = len(meta["seeds"].split(","))
     m.update({
@@ -196,7 +196,7 @@ def run_metrics(run_dir: str) -> dict:
         m[f"guidance_not_{k}"] = sum(1 for e in judged if e["props"].get(k) is False)
     procs = x.of("M4")
     apps = [a for p in procs for g in x.sources(p["id"], "APPLIES") for a in x.out[g] if a["type"] == "APPLIED_IN"]
-    m.update({"procedures": len(procs), "procedure_motifs": len({p["data"].get("motif") for p in procs}),
+    m.update({"procedures": len(procs), "procedure_motifs": len({p["data"].get("feature") for p in procs}),
               "procedure_judged": len(apps),
               "procedure_applied": sum(1 for a in apps if a["props"].get("applied") is True),
               "procedure_effective": sum(1 for a in apps if a["props"].get("effective") is True),
@@ -251,7 +251,7 @@ def run_metrics(run_dir: str) -> dict:
                 if any(k in ended and ended[k] < t for k in p.get("keys", [])):
                     truth_prop.add(f"{p['agent']}|{p.get('iteration')}")
         acc["repeated_proposals"] = prf(truth_prop, by_rule["repeated_proposals"])
-        confirmed = [d for d in diags if x.verification.get(d["id"], {}).get("claim", {}).get("form") == "rdkit_parse"]
+        confirmed = [d for d in diags if x.verification.get(d["id"], {}).get("claim", {}).get("form") == "domain_check"]
         m["confirmed_cause_findings"] = len(confirmed)
         m["confirmed_cause_correct"] = (sum(1 for d in confirmed if not chem.parses(d["key"])) / len(confirmed)
                                         if confirmed else None)
@@ -292,7 +292,7 @@ def adaptation_metrics(meta: dict, comps: list, proposals: list, computation_log
     if not motifs:
         return {}
     switch_t = meta.get("fault_switch_at")
-    props = sorted(((as_float(p.get("started_at")) or 0, chem.canonical(smiles_of(p) or "")) for p in proposals))
+    props = sorted(((as_float(p.get("started_at")) or 0, chem.canonical(entity_of(p) or "")) for p in proposals))
     out = {"phase_switch_reached": switch_t is not None}
     for i, motif in enumerate(motifs):
         lo, hi = (props[0][0] if props else 0), float("inf")
@@ -336,7 +336,7 @@ def relevant(x: Export, entry_id: str, query_mols: list[str]) -> bool:
     return bool(qf & ef)
 
 
-CHANNELS = ("bm25", "semantic", "chem", "graph")
+CHANNELS = ("bm25", "semantic", "graph")
 
 
 def retrieval_metrics(events: list, x: Export) -> dict:
@@ -350,7 +350,7 @@ def retrieval_metrics(events: list, x: Export) -> dict:
                if i in x.entries]
         name = "scheduled" if kind == "context" else "on_demand"
         out[f"retrieved_{name}"] = len(ret)
-        out[f"retrieval_precision_{name}"] = (sum(relevant(x, i, p["molecules"]) for p, i in ret) / len(ret)
+        out[f"retrieval_precision_{name}"] = (sum(relevant(x, i, p["entities"]) for p, i in ret) / len(ret)
                                               if ret else None)
         for ch in CHANNELS:
             out[f"retrieved_{name}_by_{ch}"] = sum(1 for p in evs for r in p.get("ranks", {}).values() if ch in r)

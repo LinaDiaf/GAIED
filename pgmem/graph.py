@@ -2,9 +2,9 @@
 The relations of the shared memory: typed, directed edges between nodes, stored in Redis next to the entries. This
 is the only place where a relation is stored (an entry never holds the id of another node).
 
-Nodes are entry ids (m1:..., m2:..., m3:..., m4:...), guidance ids (g:...) and domain entities (mol:<canonical
-SMILES>, motif:<name>). Every edge records who created it and its origin: "deterministic" (computed by code: RDKit,
-Flowcept references, a rule, a numerical check) or "llm" (proposed by a language model: an agent citing its
+Nodes are entry ids (m1:..., m2:..., m3:..., m4:...), guidance ids (g:...) and the domain's entities and features
+(ent:<canonical identifier>, feat:<name>, pgmem/domain.py). Every edge records who created it and its origin:
+"deterministic" (computed by code: the domain's own functions, Flowcept references, a rule, a numerical check) or "llm" (proposed by a language model: an agent citing its
 evidence, an explanation). Only deterministic evidence counts in a verdict; LLM edges are shown as proposed.
 
 Relations (source -> target), by family:
@@ -14,8 +14,8 @@ Relations (source -> target), by family:
                 DERIVED_FROM    procedure -> failures it was derived from
                 JUSTIFIED_BY    procedure -> knowledge that justifies it
                 APPLIES         guidance -> procedure or diagnosis it applies
-  association   ABOUT           entry -> molecule or motif it is about
-                HAS_MOTIF       molecule -> motif
+  association   ABOUT           entry -> entity or feature it is about
+                HAS_FEATURE     entity -> feature
                 PART_OF         result or failure -> attempt (iteration) that produced it
                 EXPLAINS        statement or diagnosis -> what it proposes to explain
                 APPLIED_IN      guidance -> the attempt in which it was judged (applied, effective)
@@ -29,7 +29,7 @@ Redis keys (namespace pgmem:{ns}):
   edgekey         hash "source|type|target|origin" -> edge id (one edge per relation and origin: an author
                   may cite a result and a check may confirm it, two edges)
   edges           sorted set of all edge ids by creation time
-  entities        set of the entity nodes (molecules, motifs)
+  entities        set of the entity and feature nodes
 Creation and deletion run as Lua scripts: the edge, both indexes and the triple index change together or not at all.
 """
 from __future__ import annotations
@@ -44,7 +44,7 @@ import redis
 
 EVIDENCE = ("SUPPORTED_BY", "CONTRADICTED_BY")
 DEPENDENCY = ("DIAGNOSED_FROM", "DERIVED_FROM", "JUSTIFIED_BY", "APPLIES")
-ASSOCIATION = ("ABOUT", "HAS_MOTIF", "PART_OF", "EXPLAINS", "APPLIED_IN")
+ASSOCIATION = ("ABOUT", "HAS_FEATURE", "PART_OF", "EXPLAINS", "APPLIED_IN")
 IMPACT = DEPENDENCY + ("SUPPORTED_BY",)
 ORIGINS = ("deterministic", "llm")
 
@@ -56,8 +56,8 @@ RELATIONS: dict[str, tuple[tuple, tuple]] = {
     "DERIVED_FROM": (("m4",), ("m2",)),
     "JUSTIFIED_BY": (("m4",), ("m3",)),
     "APPLIES": (("g",), ("m4", "m2")),
-    "ABOUT": (("m1", "m2", "m3", "m4"), ("mol", "motif")),
-    "HAS_MOTIF": (("mol",), ("motif",)),
+    "ABOUT": (("m1", "m2", "m3", "m4"), ("ent", "feat")),
+    "HAS_FEATURE": (("ent",), ("feat",)),
     "PART_OF": (("m1", "m2"), ("m2",)),
     "EXPLAINS": (("m3", "m2"), ("m1", "m2", "m3")),
     "APPLIED_IN": (("g",), ("m2",)),
@@ -105,7 +105,7 @@ class GraphStore:
 
     # ------------------------------------------------------------------ entities
     def add_entity(self, node: str) -> None:
-        if node_type(node) not in ("mol", "motif"):
+        if node_type(node) not in ("ent", "feat"):
             raise ValueError(f"not an entity node: {node}")
         self.r.sadd(self._k("entities"), node)
 

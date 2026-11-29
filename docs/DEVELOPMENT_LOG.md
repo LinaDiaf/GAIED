@@ -58,3 +58,19 @@ repeated-proposal guidance no longer repeats molecules or shows an empty part. P
 pending the author's decision: amide as the phase-2 motif, 5 iterations in every scenario, the best-IE metric
 restricted to molecules with at least two heavy atoms and no radical.
 
+
+## Domain-independent core (evaluation design pgmem-v3.2)
+
+The memory core no longer contains chemistry. Everything it needs to know about the entities of a science goes
+through `pgmem/domain.py` (identity, features, measurement, failure classes, provenance fields, the words of its
+prompts); GAIED's chemistry moved to `domains/chemistry.py` (formerly `pgmem/chem.py`) and fault injection, which
+selects molecules by SMARTS, to `evaluation/faults.py`. Node and relation names follow: `ent:` and `feat:` nodes,
+`HAS_FEATURE`, procedures keyed by failure class and feature, the `feature_effect` claim form, the `domain_check`
+confirmation of a cause, and the agents' KNOWLEDGE fields `supporting`, `contradicting`, `explains`; the
+`query_memory` tool takes an `entity` argument.
+
+The chemical retrieval channel (Tanimoto similarity, and the Tanimoto >= 0.4 rule of procedure applicability) was
+removed: it was the only domain-specific channel, and the graph channel already reaches structurally related
+entries through shared features. Retrieval has three channels (BM25, semantic, graph); the `full-no-chem` ablation
+is gone. Results of design pgmem-v3.1 are not comparable and are not mixed with new runs (memories exported before
+this change use the old node names; `evaluation.metrics` reads the new ones).

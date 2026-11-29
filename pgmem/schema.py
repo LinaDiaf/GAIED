@@ -1,6 +1,6 @@
 """
 Nodes of the shared memory. The memory is a property graph: its nodes are the entries M1-M4, the domain's entities
-(molecules, motifs) and the analysis agent's guidance; every relation between nodes is an edge of pgmem/graph.py,
+and their features (pgmem/domain.py) and the analysis agent's guidance; every relation between nodes is an edge of pgmem/graph.py,
 never a field of an entry. An entry holds only what describes it, plus its references to Flowcept (ProvRef), which
 are external identifiers, not nodes.
 
@@ -41,12 +41,12 @@ def now() -> float:
     return time.time()
 
 
-def molecule_node(smiles: str) -> str:
-    return f"mol:{DOMAIN.canonical(smiles)}"
+def entity_node(x: str) -> str:
+    return f"ent:{DOMAIN.canonical(x)}"
 
 
-def motif_node(name: str) -> str:
-    return f"motif:{name}"
+def feature_node(name: str) -> str:
+    return f"feat:{name}"
 
 
 @dataclass
@@ -67,7 +67,7 @@ class Entry:
     category: str
     kind: str
     text: str                            # one human-readable sentence
-    key: str = ""                        # exact-retrieval key: canonical molecule, agent, rule key...
+    key: str = ""                        # exact-retrieval key: canonical entity, agent, rule key...
     author: str = ""
     campaign_id: str | None = None
     prov_refs: list[dict] = field(default_factory=list)
@@ -122,7 +122,7 @@ def attempt(text: str, author: str, iteration: int, proposed: list[str], propose
 def failure(entity: str, failure_class: str, error: str, author: str, iteration: int, spelling: str,
             prov_refs: list[dict] | None = None, campaign_id: str | None = None) -> Entry:
     """M2: a computation that failed."""
-    return Entry("M2", "failure", f"Simulation of {entity} failed ({failure_class})", key=entity, author=author,
+    return Entry("M2", "failure", f"Computation of {entity} failed ({failure_class})", key=entity, author=author,
                  campaign_id=campaign_id, prov_refs=prov_refs or [],
                  data={"failure_class": failure_class, "error": error[:500], "iteration": iteration,
                        "spelling": spelling})
@@ -148,15 +148,15 @@ def knowledge(statement: str, epistemic_status: str, author: str, scope: str = "
 
 
 def procedure(text: str, trigger: str, preconditions: str, actions: str, expected_outcome: str, limitations: str,
-              author: str, key: str, failure_class: str, motif: str | None, prov_refs: list[dict] | None = None,
+              author: str, key: str, failure_class: str, feature: str | None, prov_refs: list[dict] | None = None,
               campaign_id: str | None = None) -> Entry:
-    """M4: reusable guidance for one failure class, on molecules with one motif (None: any molecule). The
+    """M4: reusable guidance for one failure class, on entities with one feature (None: any entity). The
     experiences it comes from are DERIVED_FROM edges, the knowledge that justifies it JUSTIFIED_BY edges, and its
     applications the APPLIED_IN edges of the guidance that applied it."""
     return Entry("M4", "procedure", text, key=key, author=author, campaign_id=campaign_id, prov_refs=prov_refs or [],
                  data={"trigger": trigger, "preconditions": preconditions, "actions": actions,
                        "expected_outcome": expected_outcome, "limitations": limitations,
-                       "failure_class": failure_class, "motif": motif})
+                       "failure_class": failure_class, "feature": feature})
 
 
 @dataclass

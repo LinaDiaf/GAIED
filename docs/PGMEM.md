@@ -2,16 +2,18 @@
 
 `pgmem` gives GAIED's scientific agents a shared, persistent memory, and adds an independent analysis agent that
 reads that memory and Flowcept's provenance, detects problems and sends guidance. The memory is a **property graph**
-in Redis: its nodes are typed entries (M1-M4) and the domain's entities, and every relation between nodes is a typed
-edge. Provenance stays in Flowcept: the memory refers to it, it never copies it.
+in Redis: its nodes are typed entries (M1-M4) and the domain's entities and features, and every relation between
+nodes is a typed edge. Provenance stays in Flowcept: the memory refers to it, it never copies it. The memory core
+knows no particular science: what it needs to know about the entities of a domain goes through one interface
+(`pgmem/domain.py`, see "Domain" below); GAIED's chemistry is one implementation of it (`domains/chemistry.py`).
 
 ```
             Flowcept (execution provenance)                  Redis
    tasks, LLM calls, LangGraph nodes  <── ProvRef ──  ┌──────────────── memory graph ─────────────────┐
           │ (online channel / JSONL)                  │  nodes: M1 result   M2 attempt/failure/diag.  │
           ▼                                           │         M3 knowledge  M4 procedure            │
-   ┌────────────────┐   events (Redis Stream)         │         mol:<SMILES>  motif:<name>  g:<guid.> │
-   │ analysis agent │ ◄────────────────────────────── │  edges: ABOUT HAS_MOTIF PART_OF SUPPORTED_BY  │
+   ┌────────────────┐   events (Redis Stream)         │         ent:<id>  feat:<name>  g:<guidance>   │
+   │ analysis agent │ ◄────────────────────────────── │  edges: ABOUT HAS_FEATURE PART_OF SUPPORTED_BY│
    │  rules, graph  │ ──── diagnoses, procedures, ──► │         CONTRADICTED_BY EXPLAINS DIAGNOSED_FROM│
    │  traversal,    │      verdicts, edges, guidance  │         DERIVED_FROM JUSTIFIED_BY APPLIES     │
    │  verification  │                                 │         APPLIED_IN                            │
@@ -30,13 +32,14 @@ edge. Provenance stays in Flowcept: the memory refers to it, it never copies it.
 | `pgmem/schema.py` | the nodes: entries M1-M4, guidance, ProvRef; epistemic status |
 | `pgmem/graph.py` | the relations: `GraphStore`, vocabulary, families, traversal |
 | `pgmem/store.py` | `MemoryStore`: entries, entity nodes, verdicts, embeddings cache, guidance, event stream, export |
-| `pgmem/domain.py`, `pgmem/chem.py` | the domain interface and its chemistry instance (molecules, motifs, similarity) |
-| `pgmem/retrieval.py`, `pgmem/embeddings.py` | hybrid retrieval (BM25, embeddings, Tanimoto, graph; RRF) and completion |
+| `pgmem/domain.py` | the domain interface (entities, features, measurement, failure classes, provenance fields, words) |
+| `domains/chemistry.py` | its GAIED instance: molecules (SMILES, RDKit), functional groups (SMARTS), xTB failure classes; outside the core |
+| `pgmem/retrieval.py`, `pgmem/embeddings.py` | hybrid retrieval (BM25, embeddings, graph; RRF) and completion |
 | `pgmem/verification.py` | verdicts of statements against the results |
-| `pgmem/agent_client.py` | what an agent does with the memory at each point of its workflow; the per-molecule lock |
+| `pgmem/agent_client.py` | what an agent does with the memory at each point of its workflow; the per-entity lock |
 | `pgmem/analyzer.py`, `pgmem/llm.py` | the analysis agent and its prompts |
 | `pgmem/provenance.py` | adapter to Flowcept (JSONL files, online channel) |
-| `pgmem/faults.py` | fault injection for the controlled evaluation |
+| `evaluation/faults.py` | fault injection for the controlled evaluation (chemistry: SMARTS patterns) |
 | `pgmem/show.py`, `pgmem/collect.py` | print a memory; zip a namespace's memory, events, provenance and reports |
 | `pgmem/goal.py` | the campaign goal, what "better" means for a result, the quote check; read or set the goal |
 
@@ -46,14 +49,14 @@ An entry holds only what describes it; an id of another node is never a field of
 
 | Node | Types | Holds |
 |---|---|---|
-| M1 | `result` | molecule, quantity, value, unit, conditions (including convergence), spelling used, Flowcept task |
+| M1 | `result` | entity, quantity, value, unit, conditions (including convergence), spelling used, Flowcept task |
 | M2 | `attempt` | one agent iteration: proposals and their time, reused results, improved or not, best before and after |
 | | `failure` | failed computation: failure class, error message |
 | | `diagnosis` | the analysis agent's reading of a problem: rule, problem type, epistemic status, context |
 | M3 | `knowledge` | statement, scope, epistemic status, uncertainty |
-| M4 | `procedure` | trigger, preconditions, actions, expected outcome, limitations, failure class and motif it is for |
-| `mol:<canonical SMILES>` | entity | identity only; created with its `HAS_MOTIF` edges |
-| `motif:<name>` | entity | one name of the closed vocabulary (`chem.FEATURES`, generic groups left out) |
+| M4 | `procedure` | trigger, preconditions, actions, expected outcome, limitations, failure class and feature it is for |
+| `ent:<canonical id>` | entity | identity only (the domain's canonical spelling); created with its `HAS_FEATURE` edges |
+| `feat:<name>` | feature | one name of the domain's closed vocabulary (for chemistry: functional groups, generic ones left out) |
 | `g:<id>` | guidance | message, target agent (or `*`), problem type, epistemic status, machine-checkable part, delivery log |
 
 Provenance references (`prov_refs`: task, workflow, campaign) stay in the entries: they are external identifiers,
@@ -61,8 +64,8 @@ not nodes. Problem types of diagnoses: `technical_failure`, `data_quality`, `wor
 
 ## Relations
 
-Directed, typed edges; each records `created_by` and its `origin`: `deterministic` (code: RDKit, Flowcept
-references, a rule, a numerical check) or `llm` (an agent citing its evidence, an explanation, a justification
+Directed, typed edges; each records `created_by` and its `origin`: `deterministic` (code: the domain's functions,
+Flowcept references, a rule, a numerical check) or `llm` (an agent citing its evidence, an explanation, a justification
 proposed by the analysis agent's LLM).
 
 | Family | Relation | Source → target |
@@ -73,8 +76,8 @@ proposed by the analysis agent's LLM).
 | | `DERIVED_FROM` | procedure → failures it was derived from |
 | | `JUSTIFIED_BY` | procedure → knowledge that justifies it |
 | | `APPLIES` | guidance → procedure or diagnosis it applies |
-| association | `ABOUT` | entry → molecule or motif |
-| | `HAS_MOTIF` | molecule → motif |
+| association | `ABOUT` | entry → entity or feature |
+| | `HAS_FEATURE` | entity → feature |
 | | `PART_OF` | result or failure → the attempt that produced it |
 | | `EXPLAINS` | statement or diagnosis → what it proposes to explain |
 | | `APPLIED_IN` | guidance → the attempt in which it was judged (`applied`, `effective`) |
@@ -98,7 +101,7 @@ edges, entities                     all edge ids by time; entity nodes
 verification                        verdict records, by entry id
 emb                                 embeddings of entries
 g:{id}, gq, gseen:{agent}           guidance, its index, what each agent has received
-claim:{molecule}                    per-molecule lock
+claim:{entity}                      per-entity lock
 goal                                the campaign goal and its direction (hash), for the analysis agent
 events                              memory events (Redis Stream, consumer group of the analysis agent)
 ```
@@ -114,7 +117,7 @@ g.remove(edge_id); g.get(edge_id); g.find(source, relation, target, origin)
 g.outgoing(node, types=None); g.incoming(node, types=None); g.neighbors(node, "out" | "in" | "both", types)
 g.traverse(start, direction, types, max_depth=2, max_nodes=50) -> [Reach(node, depth, path)]
 g.dependents(node, max_depth=3)          # what rests on a node (IMPACT edges backwards)
-store.link(...)                          # g.add through the store; store.molecule(smiles), store.motif(name)
+store.link(...)                          # g.add through the store; store.entity(id), store.feature(name)
 ```
 
 Unknown relations, node types that a relation does not allow, missing nodes and unknown origins are refused;
@@ -126,50 +129,79 @@ an edge already there is returned instead of a duplicate.
    `observation` (what was seen), `hypothesis` (what is supposed), `explanation` (a proposed cause).
 2. **Verdict**, computed by code and never declared (`pgmem/verification.py`): `supported`, `contradicted`,
    `inconclusive`. The LLM only puts a statement in one of four checkable forms; the check is deterministic on the
-   results without a data-quality problem:
+   results without a data-quality problem. V(X) is the measured value of entity X; the tolerance and the margin are
+   the domain's (chemistry: 0.05 eV and 0.01 eV):
 
-| Form | Example | Check |
+| Form | Example (chemistry) | Check |
 |---|---|---|
-| value | "the IE of X is about v" | \|IE(X) - v\| <= 0.05 eV |
-| bound | "the IE of X is above v" | IE(X) > v (or < v) |
-| comparison | "X has a higher IE than Y" | IE(X) - IE(Y), undecided within 0.01 eV |
-| motif effect | "a nitrile increases the IE" | mean with vs without the motif, Welch's \|t\| >= 2, 2 results per group |
+| value | "the IE of X is about v" | \|V(X) - v\| <= tolerance |
+| bound | "the IE of X is above v" | V(X) > v (or < v) |
+| comparison | "X has a higher IE than Y" | V(X) - V(Y), undecided within the margin |
+| feature effect | "a nitrile increases the IE" | mean with vs without the feature, Welch's \|t\| >= 2, 2 results per group |
 
 A statement that fits no form, a missing or unreliable result, or no clear difference gives `inconclusive`; missing
 evidence never gives `contradicted`. A verdict says whether the team's current results agree, not whether a
 statement is true. It is kept apart (with its history), its results are recorded as deterministic evidence edges,
-and both are recomputed when a new result falls in the statement's scope. A diagnosis whose cause RDKit confirms (the
-SMILES cannot be read) is an `explanation` with a `supported` verdict.
+and both are recomputed when a new result falls in the statement's scope. A diagnosis whose cause the domain confirms
+by a deterministic check (chemistry: RDKit cannot read the SMILES) is an `explanation` with a `supported` verdict.
 
 An entry is never rewritten: a contradicted statement keeps its text and status; the verdict and the edges say what
 the evidence shows.
 
 ## Retrieval
 
-A query is the current task: its text, the molecules it is about (named in the text, the agent's seed and recent
-proposals) and the failure classes the agent met recently. Four channels rank the candidates of a category, each on
+A query is the current task: its text, the entities it is about (named in the text, the agent's seed and recent
+proposals) and the failure classes the agent met recently. Three channels rank the candidates of a category, each on
 its own (`PGMEM_CHANNELS`), and Reciprocal Rank Fusion combines the rankings (score = sum of 1 / (60 + rank)): no
 weights to tune.
 
 | Channel | Finds |
 |---|---|
-| `bm25` | exact words: SMILES, error classes, names |
+| `bm25` | exact words: identifiers (SMILES), error classes, names |
 | `semantic` | the same meaning in other words, on M2-M4 (Ollama embeddings, `PGMEM_EMBED_MODEL`, cached) |
-| `chem` | similar molecules (Tanimoto of Morgan fingerprints), even without a shared motif |
-| `graph` | entries ABOUT a task molecule (distance 1), ABOUT one of its motifs (2), ABOUT another molecule with one of its motifs (3) |
+| `graph` | entries ABOUT a task entity (distance 1), ABOUT one of its features (2), ABOUT another entity with one of its features (3) |
 
-Only `chem` and the motif nodes are specific to chemistry (`pgmem/domain.py`); another domain replaces them.
+No channel depends on the domain. An earlier version had a fourth, chemical channel (Tanimoto similarity of Morgan
+fingerprints); it was removed to keep the core domain-independent: structural relatedness is reached through the
+graph instead (two molecules that share a functional group are two hops apart), with no similarity threshold.
 
 Retrieval is followed by **completion**: each entry is shown with its direct neighbors (a result with its
 data-quality warning, a failure with its proposed explanation, a statement with its verdict and evidence, a
 procedure with where it comes from and what its applications gave).
 
-A procedure is shown when it applies: for a motif, when the task's molecules carry it or resemble (Tanimoto >= 0.4)
-the molecules it was derived from; for a failure class on any molecule, when the agent met that class recently.
+A procedure is shown when it applies: for a feature, when the task's entities have it; for a failure class on any
+entity, when the agent met that class recently.
 
 Agents access the memory in two ways, both logged (`context` and `memory_query` events, with the rank each channel
 gave): scheduled sections at `plan`, `critique` and `update`; and the `query_memory` tool at experiment selection
 (`PGMEM_ON_DEMAND`, at most `PGMEM_MEMORY_QUERIES` rounds).
+
+## Domain
+
+The memory core (`pgmem/`) contains no chemistry: no RDKit, SMILES, functional group, unit or xTB error message.
+Everything it must know about a science goes through `pgmem/domain.py`, chosen by `PGMEM_DOMAIN` (a module with a
+`DOMAIN` object):
+
+| Part | What the domain provides | Used by |
+|---|---|---|
+| identity | `canonical`, `valid`, `entities_in(text)`, `seed_of(agent)` | entity nodes, exact keys, the lock, queries |
+| features | `features(x)`, `feature_names` (closed vocabulary) | feature nodes, the graph channel, failure patterns, procedures, feature effects |
+| measurement | `quantity`, `unit`, `value_tolerance`, `comparison_margin`, `data_quality_issues` | M1, verdicts, unreliable results |
+| failures | `failure_class(message)`, `invalid_class`, `confirm_cause` | M2 failures, confirmed causes, judging guidance |
+| provenance | `computation` (Flowcept activity), `entity_of(record)` | redundant computations, downstream tasks |
+| words | `workflow`, `entity(ies)`, `notation`, `feature`, `with_feature(f)`, `default_goal` | the analysis agent's prompts, messages, the agents' KNOWLEDGE block |
+
+Without `PGMEM_DOMAIN`, the base `Domain` is used: entities are opaque identifiers without features. Results,
+failures, the lock, attempts, statements, verdicts of the value, bound and comparison forms, retrieval (BM25,
+semantic, graph by entity), the provenance rules and goal drift all still work; only the feature-based parts
+(feature nodes, failure patterns per feature, feature effects) stay empty. `tests/test_generic_domain.py` runs the
+core with a second, non-chemical domain (alloy compositions, features = elements) and with the base domain, and
+checks that neither loads RDKit nor the chemistry domain.
+
+GAIED's instance is `domains/chemistry.py` (molecules in SMILES read by RDKit, 13 specific functional groups of a
+SMARTS vocabulary as features, the failure classes of the xTB pipeline, ionization energy in eV, convergence of the
+geometry optimization as data quality). `docker/docker-compose.yml` and the evaluation set
+`PGMEM_DOMAIN=domains.chemistry`.
 
 ## Integration in the GAIED workflow
 
@@ -177,7 +209,7 @@ gave): scheduled sections at `plan`, `critique` and `update`; and the `query_mem
 |---|---|
 | `plan`, `critique`, `update` | memory sections and guidance in the prompt (`context`) |
 | `tool_calling` | team's measured and failed molecules (`explored`); `query_memory` tool; proposals recorded |
-| `simulate` | existing result reused, or the per-molecule lock; result (M1 ABOUT its molecule) or failure (M2) |
+| `simulate` | existing result reused, or the per-entity lock; result (M1 ABOUT its molecule) or failure (M2) |
 | `conclude` | a `KNOWLEDGE` block asked for: statements (M3) with their status, the molecules they cite (evidence edges of origin `llm`) and what they explain; the iteration's attempt (M2), which its results and failures are `PART_OF` |
 
 ### Goal
@@ -296,19 +328,20 @@ process: the pool worker is a fork whose Flowcept buffer is never flushed), `[ga
 |---|---|---|
 | `PGMEM_MODE` | `off` | `off`, `basic`, `structured`, `full` |
 | `PGMEM_NAMESPACE` | `default` | memory namespace (a new one per experiment) |
-| `PGMEM_GOAL` | `find molecules with high ionization energy` | the campaign goal, written in the memory if it has none (the same goal as GAIED's prompt) |
+| `PGMEM_DOMAIN` | unset (compose and evaluation: `domains.chemistry`) | the module of the domain (`pgmem/domain.py`); unset: opaque identifiers, no features |
+| `PGMEM_GOAL` | the domain's `default_goal` (chemistry: `find molecules with high ionization energy`) | the campaign goal, written in the memory if it has none (the same goal as GAIED's prompt) |
 | `REDIS_HOST`, `REDIS_PORT` | `localhost`, `6379` | Redis server |
 | `PGMEM_RETRIEVAL_LIMIT` | `5` | entries per section of a prompt |
-| `PGMEM_CHANNELS` | `bm25,semantic,chem,graph` | retrieval channels (ablations) |
+| `PGMEM_CHANNELS` | `bm25,semantic,graph` | retrieval channels (ablations) |
 | `PGMEM_EMBED_MODEL`, `OLLAMA_URL` | `nomic-embed-text`, `http://localhost:11434` | embedding model of the semantic channel (off for the process if unreachable) |
 | `PGMEM_ON_DEMAND`, `PGMEM_MEMORY_QUERIES` | `true`, `2` | the `query_memory` tool and its rounds per decision |
-| `PGMEM_CLAIM_TTL_S` | `600` | expiry of a per-molecule lock |
+| `PGMEM_CLAIM_TTL_S` | `600` | expiry of a per-entity lock |
 | `PGMEM_ANALYZER_LLM` | `true` | `false`: the analysis agent runs its deterministic rules only (its LLM queue is not served) |
 | `PGMEM_ANALYSIS_DEPTH` | `3` | how far the analysis agent follows what rests on a node |
 | `PGMEM_ANALYSIS_SOURCES` | `memory,provenance` | sources the analysis agent analyzes (the judgement of guidance always runs) |
 | `PGMEM_PROVENANCE` | `auto` | `auto`, `stream`, `jsonl`, `none` |
 | `PGMEM_JSONL_GLOB` | `output/flowcept_buffer_*.jsonl` | Flowcept files read by the analysis agent |
-| `PGMEM_FAULTS`, `PGMEM_FAULTS_LOG` | unset | fault injection (`pgmem/faults.py`) and its ground-truth log |
+| `PGMEM_FAULTS`, `PGMEM_FAULTS_LOG` | unset | fault injection (`evaluation/faults.py`) and its ground-truth log |
 | `TOOL_CALL_RETRIES` | `3` | retries when the LLM gives no tool call |
 | `LLM_PROVIDER=openai`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | | an API in the OpenAI format instead of Ollama (`docker/env.example.txt`) |
 | `LLM_RPM`, `LLM_RPD` | unset | the API key's quota per minute and per day: every process using the key waits for a free slot (counted in Redis); a 429 answer is retried after the delay the provider gives; an exhausted daily quota stops the run |
@@ -345,6 +378,7 @@ Redis required (`REDIS_HOST`, `REDIS_PORT`):
 ```bash
 python tests/test_graph.py              # the graph: edges, both directions, traversal, duplicates, deletion
 python tests/test_pgmem.py              # memory, retrieval, verdicts, analysis agent (scripted LLM, no xTB)
+python tests/test_generic_domain.py     # the core with a non-chemical domain and with no domain at all
 python tests/test_pgmem_agent_loop.py   # GAIED's real agents and LangGraph loop with the analysis agent
 python tests/test_pgmem_flowcept.py     # Flowcept online channel and post-execution analysis
 ```

@@ -12,12 +12,12 @@ explanation, draft a procedure, advise a change of direction, read a plan agains
 prompts of explanations, procedures and advice, so that they serve it):
   result     redundant computation; data quality, and the impact analysis of an unreliable result (what rests on
              it, through IMPACT edges, up to PGMEM_ANALYSIS_DEPTH); verdicts of the statements in its scope
-  failure    repeated failure of a molecule (cause confirmed by RDKit when it cannot read the SMILES); recurring
-             failures of one class on molecules sharing a motif (graph: failure -> molecule -> motif -> other
-             molecules -> their failures), with a candidate explanation, a procedure for that class and motif, and the
-             procedure applied when it already exists
+  failure    repeated failure of an entity (cause confirmed when the domain has a deterministic check for it);
+             recurring failures of one class on entities sharing a feature (graph: failure -> entity -> feature ->
+             other entities -> their failures), with a candidate explanation, a procedure for that class and feature,
+             and the procedure applied when it already exists
   knowledge  a statement resting on an unreliable result; its verdict, and what rests on it when it is contradicted
-  proposals  proposals of molecules the team already measured or saw fail
+  proposals  proposals of entities the team already measured or saw fail
   attempt    whether the guidance an agent received was applied and effective (APPLIED_IN edges); a procedure that
              worked before and no longer does; results moving away from the campaign goal over three iterations;
              goal drift: the LLM reads the plan and conclusions against the goal, its finding is kept only when the
@@ -44,14 +44,14 @@ from collections import Counter
 
 import redis
 
-from . import chem, verification
+from . import verification
 from .config import Config
 from .domain import DOMAIN
 from .goal import quoted_in, ranked, score
 from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTION, AnalysisLLM
-from .provenance import ProvenanceIndex, as_dict, is_computation, make_source, smiles_of
+from .provenance import ProvenanceIndex, as_dict, entity_of, is_computation, make_source
 from .retrieval import describe, procedure_history, unreliable
-from .schema import Entry, Guidance, diagnosis, molecule_node, motif_node, procedure
+from .schema import Entry, Guidance, diagnosis, entity_node, feature_node, procedure
 from .store import MemoryStore
 
 log = logging.getLogger("pgmem.analyzer")
@@ -181,8 +181,8 @@ class Analyzer:
             did, _ = self.s.add(diagnosis(rule, key, text, problem_type, status, ME, context, prov_refs,
                                           self.cfg.campaign_id))
             self.s.r.hset(self.s._k("analyzer", "fired"), f"{rule}|{key}", did)
-            if about is None and DOMAIN.valid(key) and self.s.exists(molecule_node(key)):
-                about = molecule_node(key)       # a diagnosis keyed by a molecule is about it
+            if about is None and DOMAIN.valid(key) and self.s.exists(entity_node(key)):
+                about = entity_node(key)         # a diagnosis keyed by an entity is about it
             if about:
                 self.s.link(did, about, "ABOUT", ME)
         for node in dict.fromkeys(based_on):
@@ -222,7 +222,7 @@ class Analyzer:
         return "\n".join(lines)
 
     def _label(self, node: str) -> str:
-        if node.startswith(("mol:", "motif:")):
+        if node.startswith(("ent:", "feat:")):
             return node.split(":", 1)[1]
         if node.startswith("g:"):
             g = self.s.get_guidance(node)
@@ -247,12 +247,12 @@ class Analyzer:
         if m1 is None:
             return
         key = m1.key
-        # redundant computations: the same molecule computed more than once (memory and provenance); one computation
+        # redundant computations: the same entity computed more than once (memory and provenance); one computation
         # appears in Flowcept as a tool_call and a parsl_task: count the parsl_task records, as the memory does
         computed = {r["task_id"] for e in self.s.by_key("M1", key) for r in e.prov_refs if r.get("task_id")}
         camp = {r.get("campaign_id") for r in m1.prov_refs}
         computed |= {r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
-                     and r.get("campaign_id") in camp and chem.canonical(smiles_of(r) or "") == key}
+                     and r.get("campaign_id") in camp and DOMAIN.canonical(entity_of(r) or "") == key}
         if len(computed) > 1:
             results = [e.id for e in self.s.by_key("M1", key)]
             did, new = self._diagnose("redundant_computation", key, f"{key} was computed {len(computed)} times",
@@ -260,7 +260,7 @@ class Analyzer:
             if new:
                 self._guide(f"{key} has already been computed ({m1.text}); do not compute it again.", "workflow",
                             "observation", [did], check={"avoid_keys": [key]})
-        issues = chem.data_quality_issues(m1.data.get("value"), m1.data.get("conditions", {}))
+        issues = DOMAIN.data_quality_issues(m1.data.get("value"), m1.data.get("conditions", {}))
         if issues:
             self._data_quality(m1, issues)
         if self.cfg.structured:
@@ -277,7 +277,7 @@ class Analyzer:
         did, new = self._diagnose("invalid_artifact", m1.id, text, "data_quality", "observation", [m1.id],
                                   m1.prov_refs, {"subject": m1.id, "issues": issues, "affected": impact,
                                                  "downstream_tasks": downstream},
-                                  molecule_node(m1.key) if self.s.exists(molecule_node(m1.key)) else None)
+                                  entity_node(m1.key) if self.s.exists(entity_node(m1.key)) else None)
         if new:
             msg = f"The result {m1.text} is unreliable ({'; '.join(issues)}). Do not build conclusions on it"
             if rests:
@@ -303,49 +303,49 @@ class Analyzer:
         f = self.s.get(p["entry"])
         if f is None:
             return
-        key, fclass, smiles = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
+        key, fclass, spelling = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
         same = [e for e in self.s.by_key("M2", key) if e.kind == "failure"]
-        if len(same) > 1:                        # the same molecule failed again
-            confirmed = chem.confirm_cause(fclass, smiles)
+        if len(same) > 1:                        # the same entity failed again
+            confirmed = DOMAIN.confirm_cause(fclass, spelling)      # the reason, when the domain can check it
             did, new = self._diagnose("repeated_failure", key, f"{key} failed {len(same)} times ({fclass})"
-                                      + ("; RDKit cannot read this SMILES" if confirmed else ""), "technical_failure",
+                                      + (f"; {confirmed}" if confirmed else ""), "technical_failure",
                                       "explanation" if confirmed else "observation", [e.id for e in same],
                                       [r for e in same for r in e.prov_refs])
             if confirmed and new:                # a cause confirmed by a deterministic check
-                verification.record(self.s, did, {"form": "rdkit_parse", "smiles": smiles},
-                                    {"verdict": "supported", "reason": "RDKit cannot read the SMILES",
-                                     "checkable": True, "evidence": [e.id for e in same]}, "RDKit check")
+                verification.record(self.s, did, {"form": "domain_check", "entity": spelling},
+                                    {"verdict": "supported", "reason": confirmed,
+                                     "checkable": True, "evidence": [e.id for e in same]}, "domain check")
             if new:
                 self._guide(f"{key} has failed {len(same)} times ({fclass})."
-                            + (" RDKit cannot read this SMILES (confirmed)." if confirmed else "")
+                            + (f" {confirmed[0].upper() + confirmed[1:]} (confirmed)." if confirmed else "")
                             + " Do not propose it again.", "technical_failure",
                             "explanation" if confirmed else "observation", [did], check={"avoid_keys": [key]})
-        motif, failures = self._pattern(f)
+        feat, failures = self._pattern(f)
         if failures:
-            self._recurring(fclass, motif, failures)
-        proc = next(iter(self.s.by_key("M4", f"{fclass}|{motif or '*'}")), None)
+            self._recurring(fclass, feat, failures)
+        proc = next(iter(self.s.by_key("M4", f"{fclass}|{feat or '*'}")), None)
         if proc is not None and proc.created_at < f.created_at and self.s.r.sadd(
                 self.s._k("analyzer", "applied"), f"{proc.id}|{f.author}"):
-            self._guide(f"Procedure for {fclass} failures" + (f" of molecules with a {motif}" if motif else "")
+            self._guide(f"Procedure for {fclass} failures" + (f" of {DOMAIN.with_feature(feat)}" if feat else "")
                         + f": {proc.data['actions']} (expected: {proc.data['expected_outcome']}; limits: "
                         f"{proc.data['limitations']})", "technical_failure", "observation", [proc.id], f.author,
-                        {"failure_class": fclass, "motif": motif})
+                        {"failure_class": fclass, "feature": feat})
 
     def _pattern(self, f: Entry) -> tuple[str | None, list[Entry]]:
-        """Recurring failures of f's class: on molecules sharing one of f's motifs (through the graph), or else on
-        any molecules. The motif chosen is the one that most often fails among the molecules computed with it."""
+        """Recurring failures of f's class: on entities sharing one of f's features (through the graph), or else on
+        any entities. The feature chosen is the one that most often fails among the entities computed with it."""
         fclass = f.data["failure_class"]
 
-        def failing(mol_node: str) -> list[Entry]:
-            out = [self.s.get(e["source"]) for e in self.g.incoming(mol_node, ["ABOUT"])]
+        def failing(node: str) -> list[Entry]:
+            out = [self.s.get(e["source"]) for e in self.g.incoming(node, ["ABOUT"])]
             return [e for e in out if e is not None and e.kind == "failure" and e.data["failure_class"] == fclass]
         best = None
-        for m in sorted(DOMAIN.motifs(f.key) if DOMAIN.valid(f.key) else ()):
-            mols = [e["source"] for e in self.g.incoming(motif_node(m), ["HAS_MOTIF"])]
-            fails = [x for mol in mols for x in failing(mol)]
+        for m in sorted(DOMAIN.features(f.key) if DOMAIN.valid(f.key) else ()):
+            nodes = [e["source"] for e in self.g.incoming(feature_node(m), ["HAS_FEATURE"])]
+            fails = [x for n in nodes for x in failing(n)]
             n_fail = len({x.key for x in fails})
-            n_ok = sum(1 for mol in mols if any(r.data.get("value") is not None and unreliable(self.s, r) is None
-                                                for r in self.s.by_key("M1", mol[4:])))
+            n_ok = sum(1 for n in nodes if any(r.data.get("value") is not None and unreliable(self.s, r) is None
+                                               for r in self.s.by_key("M1", n[4:])))
             score = (n_fail / (n_fail + n_ok), n_fail)
             if n_fail >= 2 and (best is None or score > best[0]):
                 best = (score, m, fails)
@@ -354,27 +354,27 @@ class Analyzer:
         fails = [e for e in self.s.all("M2") if e.kind == "failure" and e.data["failure_class"] == fclass]
         return None, fails if len({e.key for e in fails}) >= 2 else []
 
-    def _recurring(self, fclass: str, motif: str | None, failures: list[Entry]) -> None:
+    def _recurring(self, fclass: str, feat: str | None, failures: list[Entry]) -> None:
         """The pattern is diagnosed and announced at once (deterministic); its explanation and its procedure are
         left to the LLM queue."""
-        key, mols = f"{fclass}|{motif or '*'}", sorted({e.key for e in failures})
-        what = f"molecules with a {motif.replace('_', ' ')} group" if motif else "different molecules"
-        about = self.s.motif(motif) if motif else None
-        task = {"key": key, "failure_class": fclass, "motif": motif, "failures": [e.id for e in failures]}
+        key, keys = f"{fclass}|{feat or '*'}", sorted({e.key for e in failures})
+        what = DOMAIN.with_feature(feat) if feat else f"different {DOMAIN.entities}"
+        about = self.s.feature(feat) if feat else None
+        task = {"key": key, "failure_class": fclass, "feature": feat, "failures": [e.id for e in failures]}
         if self._fired("recurring_failure", key):
             self._diagnose("recurring_failure", key, "", "technical_failure", "observation", task["failures"])
             if self.cfg.structured and not self.s.by_key("M4", key) and self.s.r.sadd(
                     self.s._k("analyzer", "drafting"), key):       # the earlier draft was unusable: once more
                 self._defer("draft", **task)
             return
-        did, _ = self._diagnose("recurring_failure", key, f"{len(mols)} {what} failed with {fclass}: "
-                                + ", ".join(mols[:8]), "technical_failure", "observation", task["failures"],
+        did, _ = self._diagnose("recurring_failure", key, f"{len(keys)} {what} failed with {fclass}: "
+                                + ", ".join(keys[:8]), "technical_failure", "observation", task["failures"],
                                 [r for e in failures for r in e.prov_refs][:20], {"failure_class": fclass,
-                                                                                  "motif": motif}, about)
-        self._guide(f"Computations of {what} fail repeatedly with {fclass} ({', '.join(mols[:5])}). Avoid proposing "
-                    + (f"molecules with a {motif.replace('_', ' ')} group." if motif else "similar molecules."),
+                                                                                  "feature": feat}, about)
+        self._guide(f"Computations of {what} fail repeatedly with {fclass} ({', '.join(keys[:5])}). Avoid proposing "
+                    + (f"{DOMAIN.with_feature(feat)}." if feat else f"similar {DOMAIN.entities}."),
                     "technical_failure", "observation", [did],
-                    check={"failure_class": fclass, "motif": motif, "avoid_keys": mols})
+                    check={"failure_class": fclass, "feature": feat, "avoid_keys": keys})
         self._defer("explain", diagnosis=did, **task)
         if self.cfg.structured and self.s.r.sadd(self.s._k("analyzer", "drafting"), key):
             self._defer("draft", **task)
@@ -382,17 +382,17 @@ class Analyzer:
     def _task_explain(self, p: dict) -> None:
         """A candidate explanation of a failure pattern (EXPLAINS edges of origin "llm")."""
         failures = [e for e in (self.s.get(i) for i in p["failures"]) if e is not None]
-        motif, fclass = p["motif"], p["failure_class"]
-        context = self.investigate(motif_node(motif), 2, 20) if motif else ""
-        expl = self._llm_json(EXPLAIN_FAILURES, f"Error class: {fclass}\nMotif: {motif or 'none'}\n" + "\n".join(
+        feat, fclass = p["feature"], p["failure_class"]
+        context = self.investigate(feature_node(feat), 2, 20) if feat else ""
+        expl = self._llm_json(EXPLAIN_FAILURES, f"Error class: {fclass}\nShared {DOMAIN.feature}: {feat or 'none'}\n" + "\n".join(
             f"{e.key}: {e.data['error'][:200]}" for e in failures[:10]) + (f"\nGraph context:\n{context}"
                                                                             if context else ""))
         if not expl.get("explanation"):
             return
-        what = f"molecules with a {motif.replace('_', ' ')} group" if motif else "different molecules"
+        what = DOMAIN.with_feature(feat) if feat else f"different {DOMAIN.entities}"
         eid, new = self._diagnose("failure_explanation", p["key"], f"Proposed explanation of the {fclass} failures of "
                                   f"{what}: {_as_text(expl['explanation'])}", "technical_failure", "explanation",
-                                  [p["diagnosis"]], about=self.s.motif(motif) if motif else None)
+                                  [p["diagnosis"]], about=self.s.feature(feat) if feat else None)
         for e in failures:
             self.s.link(eid, e.id, "EXPLAINS", ME, "llm")
         if new and expl.get("advice"):
@@ -400,31 +400,33 @@ class Analyzer:
 
     def _task_draft(self, p: dict) -> None:
         failures = [e for e in (self.s.get(i) for i in p["failures"]) if e is not None]
-        draft = self._draft_procedure(p["failure_class"], p["motif"], failures)
+        draft = self._draft_procedure(p["failure_class"], p["feature"], failures)
         self.s.r.srem(self.s._k("analyzer", "drafting"), p["key"])       # an unusable draft may be asked again
-        self._store_procedure(p["key"], p["failure_class"], p["motif"], failures, draft)
+        self._store_procedure(p["key"], p["failure_class"], p["feature"], failures, draft)
 
-    def _draft_procedure(self, fclass: str, motif: str | None, failures: list[Entry]) -> dict:
-        """LLM draft of a procedure, given the failures and the team's knowledge about the motif (from the graph)."""
+    def _draft_procedure(self, fclass: str, feat: str | None, failures: list[Entry]) -> dict:
+        """LLM draft of a procedure, given the failures and the team's knowledge about the feature (from the
+        graph)."""
         if not self.cfg.structured:
             return {}
-        know = [self.s.get(e["source"]) for e in self.g.incoming(motif_node(motif), ["ABOUT"])] if motif else []
+        know = [self.s.get(e["source"]) for e in self.g.incoming(feature_node(feat), ["ABOUT"])] if feat else []
         know = [k for k in know if k is not None and k.category == "M3"][:10]
-        return self._llm_json(DRAFT_PROCEDURE, f"Failure class: {fclass}\nMotif: {motif or 'none'}\nFailures:\n"
+        return self._llm_json(DRAFT_PROCEDURE, f"Failure class: {fclass}\nShared {DOMAIN.feature}: {feat or 'none'}"
+                              + "\nFailures:\n"
                               + "\n".join(f"- [{e.id}] {e.text}: {e.data['error'][:200]}" for e in failures[:10])
-                              + "\nKnowledge about the motif:\n"
+                              + f"\nKnowledge about the {DOMAIN.feature}:\n"
                               + ("\n".join(f"- [{k.id}] {describe(self.s, k)}" for k in know) or "- none"))
 
-    def _store_procedure(self, key: str, fclass: str, motif: str | None, failures: list[Entry], d: dict) -> None:
+    def _store_procedure(self, key: str, fclass: str, feat: str | None, failures: list[Entry], d: dict) -> None:
         if not d.get("actions") or self.s.by_key("M4", key):
             return
         f = {k: _as_text(d.get(k, "")) for k in ("text", "trigger", "preconditions", "actions", "expected_outcome",
                                                   "limitations")}
         pid, _ = self.s.add(procedure(f["text"] or f"Procedure for {key}", f["trigger"], f["preconditions"],
-                                      f["actions"], f["expected_outcome"], f["limitations"], ME, key, fclass, motif,
+                                      f["actions"], f["expected_outcome"], f["limitations"], ME, key, fclass, feat,
                                       [r for e in failures for r in e.prov_refs][:20], self.cfg.campaign_id))
-        if motif:
-            self.s.link(pid, self.s.motif(motif), "ABOUT", ME)
+        if feat:
+            self.s.link(pid, self.s.feature(feat), "ABOUT", ME)
         for e in failures:
             self.s.link(pid, e.id, "DERIVED_FROM", ME)
         justified = d.get("justified_by") if isinstance(d.get("justified_by"), list) else []
@@ -452,7 +454,7 @@ class Analyzer:
             if self.cfg.structured and not self.s.get_verification(kid):
                 if verification.could_be_checked(k.text):
                     self._defer("verify", entry=kid)    # the LLM puts it in a checkable form, later
-                else:                                   # names no molecule, number or motif: fits no form
+                else:                                   # names no entity, number or feature: fits no form
                     claim = {"form": "none"}
                     verification.record(self.s, kid, claim, verification.check(claim, good, bad), "new statement")
 
@@ -462,7 +464,7 @@ class Analyzer:
             return
         measured = ", ".join(sorted({e.key for e in self.s.all("M1")}))[:3000]
         claim = verification.normalize(self._llm_json(verification.extraction_prompt(),
-                                                      f"Statement: {k.text}\nMeasured molecules: {measured}", with_goal=False))
+                                                      f"Statement: {k.text}\nMeasured {DOMAIN.entities}: {measured}", with_goal=False))
         good, bad = verification.results(self.s)              # the results as they are now
         res = verification.check(claim, good, bad)
         verification.record(self.s, k.id, claim, res, "new statement")
@@ -496,16 +498,16 @@ class Analyzer:
                  if e.category == "M1" or e.kind == "failure"][:20]
         did, new = self._diagnose("repeated_proposals", f"{agent}|{p.get('iteration')}",
                                   f"{agent} proposed {len(known)} already measured and {len(failed)} already failed "
-                                  f"molecule(s): {', '.join((known + failed)[:8])}", "workflow", "observation", based)
+                                  f"{DOMAIN.entity}(s): {', '.join((known + failed)[:8])}", "workflow", "observation", based)
         if new:
             seen = [f"already measured: {', '.join(dict.fromkeys(known))}"] if known else []
             seen += [f"already seen to fail: {', '.join(dict.fromkeys(failed))}"] if failed else []
-            self._guide(f"You proposed molecules the team knows ({'; '.join(seen)}). Check the team's results "
+            self._guide(f"You proposed {DOMAIN.entities} the team knows ({'; '.join(seen)}). Check the team's results "
                         f"before proposing.", "workflow", "observation", [did], agent, {"avoid_keys": known + failed})
 
     def _judge_guidance(self, p: dict) -> None:
-        """Was the guidance delivered to this agent applied in its next proposals (none of the molecules or motif it
-        warns against), and effective in their outcome (no recomputation of those molecules, no new failure of the
+        """Was the guidance delivered to this agent applied in its next proposals (none of the entities or feature it
+        warns against), and effective in their outcome (no recomputation of those entities, no new failure of the
         class it is about)? Judged once per guidance and agent, on the first attempt whose proposals came after the
         delivery; recorded as an APPLIED_IN edge."""
         a = self.s.get(p.get("entry", ""))
@@ -521,17 +523,17 @@ class Analyzer:
                 continue
             if g.check.get("goal_drift"):
                 continue                         # judged when the LLM has read this attempt (_task_goal_check)
-            avoid, fclass, motif = set(g.check.get("avoid_keys", [])), g.check.get("failure_class"), g.check.get("motif")
-            if fclass == "invalid_smiles":     # the asked behaviour (valid SMILES) is itself the outcome
-                applied, effective = all(DOMAIN.valid(k) for k in keys), None
+            avoid, fclass, feat = set(g.check.get("avoid_keys", [])), g.check.get("failure_class"), g.check.get("feature")
+            if fclass is not None and fclass == DOMAIN.invalid_class:   # well-formed entities: the behaviour asked
+                applied, effective = all(DOMAIN.valid(k) for k in keys), None     # is itself the outcome
             else:
-                carries = motif is not None and any(motif in DOMAIN.motifs(k) for k in keys)
-                applied = (not avoid & keys and not carries) if (avoid or motif) else None
+                carries = feat is not None and any(feat in DOMAIN.features(k) for k in keys)
+                applied = (not avoid & keys and not carries) if (avoid or feat) else None
                 effective = None
                 if applied and (avoid or fclass):
                     recomputed = [e for e in part if e.category == "M1" and e.key in avoid]
-                    # the expected outcome is no new failure of the class, whatever the molecule: a procedure for
-                    # one motif that no longer prevents the class (the failing motif changed) is not effective
+                    # the expected outcome is no new failure of the class, whatever the entity: a procedure for
+                    # one feature that no longer prevents the class (the failing feature changed) is not effective
                     refailed = [e for e in part if e.kind == "failure" and e.data["failure_class"] == fclass]
                     effective = not recomputed and not refailed
             self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=agent, applied=applied, effective=effective)
@@ -626,7 +628,7 @@ class Analyzer:
                                   [a.id] + ([p["moving_away"]] if p.get("moving_away") else []))
         if new and not any(g.check.get("goal_drift") for g in self.s.pending_guidance(a.author)):
             self._guide(f"Your plan or conclusions say: \"{quote}\". This may go against the campaign goal: "
-                        f"{goal}. Choose your next molecules for that goal.", "workflow", "hypothesis", [did],
+                        f"{goal}. Choose your next {DOMAIN.entities} for that goal.", "workflow", "hypothesis", [did],
                         a.author, {"goal_drift": a.id})
 
     def _judge_goal_reminders(self, a: Entry, drift: bool) -> None:
@@ -659,10 +661,10 @@ class Analyzer:
     def _on_provenance(self, rec: dict) -> None:
         sub = rec.get("subtype")
         if is_computation(rec) and sub == "parsl_task":
-            key = chem.canonical(smiles_of(rec) or "")
+            key = DOMAIN.canonical(entity_of(rec) or "")
             ids = sorted({r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
                           and r.get("campaign_id") == rec.get("campaign_id")
-                          and chem.canonical(smiles_of(r) or "") == key})
+                          and DOMAIN.canonical(entity_of(r) or "") == key})
             if len(ids) > 1:
                 self._diagnose("redundant_computation", key, f"{key} was computed {len(ids)} times", "workflow",
                                "observation", [e.id for e in self.s.by_key("M1", key)], [{"task_id": t} for t in ids])
@@ -696,9 +698,9 @@ class Analyzer:
         # GAIED records each computation as a parsl_task; files written before that fix only have the tool_call
         comps = [r for r in records if is_computation(r) and r.get("subtype") == "parsl_task"] or \
                 [r for r in records if is_computation(r)]
-        per_mol = Counter(chem.canonical(smiles_of(r) or "") for r in comps)
-        report["computations"] = {"total": len(comps), "distinct_molecules": len(per_mol),
-                                  "redundant": sum(n - 1 for n in per_mol.values() if n > 1)}
+        per_entity = Counter(DOMAIN.canonical(entity_of(r) or "") for r in comps)
+        report["computations"] = {"total": len(comps), "distinct_entities": len(per_entity),
+                                  "redundant": sum(n - 1 for n in per_entity.values() if n > 1)}
         report["findings"] = [{"id": e.id, "rule": e.data["rule"], "text": e.text,
                                "problem_type": e.data["problem_type"], "epistemic_status": e.data["epistemic_status"],
                                "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"]))}

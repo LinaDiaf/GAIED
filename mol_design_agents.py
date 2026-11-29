@@ -177,7 +177,7 @@ def _compute_energy_info(config: XTBConfig, smiles: str) -> tuple[float, dict]: 
     """The original computation, also returning its conditions and whether the optimization converged."""
     steps = config.search_steps
     if os.environ.get('PGMEM_FAULTS'):  # [pgmem] controlled evaluation only
-        from pgmem import faults
+        from evaluation import faults
         steps = faults.before(smiles, steps)
 
     # Make the initial geometry
@@ -205,7 +205,7 @@ def _compute_energy_info(config: XTBConfig, smiles: str) -> tuple[float, dict]: 
 
     value = charged_energy - neutral_energy
     if os.environ.get('PGMEM_FAULTS'):  # [pgmem] controlled evaluation only
-        from pgmem import faults
+        from evaluation import faults
         value = faults.after(smiles, value)
     info = {**xtb_conditions(config), 'converged': bool(converged),  # [pgmem]
             'opt_steps': int(getattr(dyn, 'nsteps', -1))}
@@ -716,7 +716,7 @@ class XTBSimulationAgent(Agent):
                 try:
                     _answers = '\n\n'.join(
                         f"Question: {c['args'].get('question', '')}\n"
-                        + memory.answer(c['args'].get('question', ''), c['args'].get('smiles')) for c in _questions)
+                        + memory.answer(c['args'].get('question', ''), c['args'].get('entity')) for c in _questions)
                 except Exception as exc:
                     logger.warning('Shared memory read failed: %s', exc)
                     break

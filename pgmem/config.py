@@ -4,11 +4,13 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from .domain import DOMAIN
+
 MODES = ("off", "basic", "structured", "full")
-# the goal GAIED gives its agents in their own prompt ("Look for molecules with high ionization energy"); the memory
-# keeps the same goal for the analysis agent, which checks that the agents still pursue it
-DEFAULT_GOAL = "find molecules with high ionization energy"
-CHANNELS = ("bm25", "semantic", "chem", "graph")
+# the campaign goal (PGMEM_GOAL, else the goal of the domain's case study): the memory keeps it for the analysis agent,
+# which checks that the agents still pursue it
+DEFAULT_GOAL = DOMAIN.default_goal
+CHANNELS = ("bm25", "semantic", "graph")
 SOURCES = ("memory", "provenance")
 
 
@@ -28,7 +30,7 @@ def _list(name: str, default: tuple, allowed: tuple) -> tuple:
 
 @dataclass
 class Config:
-    # off: no shared memory (original GAIED); basic: results shared between agents and the per-molecule lock;
+    # off: no shared memory (original GAIED); basic: results shared between agents and the per-entity lock;
     # structured: the graph memory written and read by the agents; full: structured + the analysis agent's guidance
     mode: str = "off"
     namespace: str = "default"
@@ -42,7 +44,7 @@ class Config:
     embed_url: str = "http://localhost:11434"
     on_demand: bool = True                  # agents may call the query_memory tool at experiment selection
     memory_queries: int = 2                 # rounds of memory questions allowed before deciding
-    claim_ttl_s: int = 600                  # a per-molecule lock left by a crashed agent expires after this
+    claim_ttl_s: int = 600                  # a per-entity lock left by a crashed agent expires after this
     analyzer_group: str = "analyzer"
     analyzer_llm: bool = True               # False: the analysis agent runs its deterministic rules only
     analysis_depth: int = 3                 # how far the analysis agent follows what rests on a node

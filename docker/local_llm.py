@@ -163,7 +163,7 @@ class OllamaLLM:
             if any(t.name == "query_memory" for t in self._tools):   # [pgmem] the memory tool takes a question
                 instruction += (
                     '\nTo ask the shared memory first, call {"name": "query_memory", "args": {"question": "<text>", '
-                    '"smiles": "<SMILES or empty>"}}; you will get its answer before deciding.')
+                    '"entity": "<SMILES or empty>"}}; you will get its answer before deciding.')
             for m in reversed(out):            # instruction appended to the last user message
                 if m["role"] == "user":
                     m["content"] += instruction
@@ -184,7 +184,7 @@ class OllamaLLM:
                 continue
             if c.get("name") == "query_memory" and "query_memory" in names and args.get("question"):
                 calls.append({"name": "query_memory", "args": {"question": str(args["question"]),
-                                                               "smiles": str(args.get("smiles") or "")}})
+                                                               "entity": str(args.get("entity") or "")}})
             elif args.get("smiles"):
                 name = c.get("name") if c.get("name") in names else default_name
                 calls.append({"name": name, "args": {"smiles": args["smiles"]}})
@@ -313,7 +313,7 @@ def scripted_answer(chat: list[dict], tools: bool, memory_tool: bool = False) ->
         picks = [s for s in SCRIPTED_POOL if f" {s} " not in f" {user.replace(',', ' ')} "][:per_call]
         if memory_tool and "Answers from the shared memory" not in user and picks:   # ask once, then decide
             return json.dumps({"tool_calls": [{"name": "query_memory", "args": {
-                "question": "Have similar molecules failed or been measured?", "smiles": picks[0]}}]})
+                "question": "Have similar molecules failed or been measured?", "entity": picks[0]}}]})
         return json.dumps({"tool_calls": [{"name": "compute_ionization_energy", "args": {"smiles": s}}
                                           for s in picks]})
     if "Synthesize any conclusions" in system:
@@ -322,7 +322,7 @@ def scripted_answer(chat: list[dict], tools: bool, memory_tool: bool = False) ->
         if "KNOWLEDGE" in system and rows:
             items = [{"statement": f"The ionization energy of {s} is above {float(v) - 1:.2f} eV",
                       "epistemic_status": "observation", "scope": "GFN2-xTB",
-                      "supporting_molecules": [s], "contradicting_molecules": [], "uncertainty": "single run"}
+                      "supporting": [s], "contradicting": [], "uncertainty": "single run"}
                      for s, v in rows[:2]]
             text += "\n\nKNOWLEDGE\n" + json.dumps(items)
         return text

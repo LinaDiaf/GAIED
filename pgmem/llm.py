@@ -13,34 +13,51 @@ import logging
 import os
 import re
 
-EXPLAIN_FAILURES = """You analyze failed simulations of a molecular design workflow.
-Given molecules whose computation failed with the same error class (and the motif they share, if any), propose a
-candidate explanation of why they fail and one short piece of advice for the agents. The agents only choose which
-molecules to compute: they cannot change the simulation method or its settings, so the advice is about the molecules
-to propose or avoid. You only propose; nothing you say is taken as a confirmed cause.
-Answer with ONLY a JSON object: {"explanation": "...", "advice": "..."}"""
+from .domain import DOMAIN
 
-SUGGEST_DIRECTION = """You advise a computational chemistry agent whose recent iterations did not improve its best
+
+def _fill(template: str) -> str:
+    """A prompt in the domain's words (pgmem/domain.py): the prompts themselves know no particular science."""
+    words = {"WORKFLOW": DOMAIN.workflow, "ENTITIES": DOMAIN.entities, "ENTITY": DOMAIN.entity,
+             "NOTATION": DOMAIN.notation, "FEATURE_NAMES": ", ".join(DOMAIN.feature_names) or "none",
+             "FEATURE": DOMAIN.feature, "QUANTITY": DOMAIN.quantity.replace("_", " "),
+             "UNIT": DOMAIN.unit or "its unit"}
+    for k, v in words.items():
+        template = template.replace(f"<<{k}>>", v)
+    return template
+
+
+EXPLAIN_FAILURES = _fill("""You analyze failed computations of a <<WORKFLOW>>.
+Given <<ENTITIES>> whose computation failed with the same error class (and the <<FEATURE>> they share, if any),
+propose a candidate explanation of why they fail and one short piece of advice for the agents. The agents only choose
+which <<ENTITIES>> to compute: they cannot change the computation method or its settings, so the advice is about the
+<<ENTITIES>> to propose or avoid. You only propose; nothing you say is taken as a confirmed cause.
+Answer with ONLY a JSON object: {"explanation": "...", "advice": "..."}""")
+
+SUGGEST_DIRECTION = _fill("""You advise an agent of a <<WORKFLOW>> whose recent iterations did not improve its best
 result. Using the team's results, failures and knowledge given below, suggest one concrete change of direction.
-Answer with ONLY a JSON object: {"advice": "..."}"""
+Answer with ONLY a JSON object: {"advice": "..."}""")
 
-DRAFT_PROCEDURE = """From several failed computations of a molecular design workflow that show the same pattern,
-write one reusable procedure for future agents. The agents only choose which molecules to compute (they cannot change
-the simulation method or its settings), so the actions are about the molecules to propose or avoid. Be specific;
-state its limits. The team's knowledge related to the
-pattern is listed with ids: give the ids of the statements that justify the procedure, if any.
+DRAFT_PROCEDURE = _fill("""From several failed computations of a <<WORKFLOW>> that show the same pattern, write one
+reusable procedure for future agents. The agents only choose which <<ENTITIES>> to compute (they cannot change the
+computation method or its settings), so the actions are about the <<ENTITIES>> to propose or avoid. Be specific;
+state its limits. The team's knowledge related to the pattern is listed with ids: give the ids of the statements that
+justify the procedure, if any.
 Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "preconditions": "...", "actions": "...",
-"expected_outcome": "...", "limitations": "...", "justified_by": ["<statement id>", ...]}"""
+"expected_outcome": "...", "limitations": "...", "justified_by": ["<statement id>", ...]}""")
 
-EXTRACT_CLAIM = """You turn one scientific statement about ionization energies into a structured claim that can be
-checked against measured values. Use exactly one of these forms, or "none" if the statement cannot be checked this way:
-{"form": "value", "molecule": "<SMILES>", "value": <eV>}                     the molecule's value is about this
-{"form": "bound", "molecule": "<SMILES>", "relation": "above|below", "value": <eV>}
-{"form": "comparison", "a": "<SMILES>", "relation": "higher|lower", "b": "<SMILES>"}   a's value is higher/lower than b's
-{"form": "motif_effect", "feature": "<one of FEATURE_NAMES>", "direction": "increases|decreases"}
-                                    molecules with this feature have higher/lower values than those without it
+EXTRACT_CLAIM = _fill("""You turn one scientific statement about the <<QUANTITY>> of <<ENTITIES>> into a structured
+claim that can be checked against measured values (in <<UNIT>>). Use exactly one of these forms, or "none" if the
+statement cannot be checked this way:
+{"form": "value", "entity": "<<<NOTATION>>>", "value": <number>}               the <<ENTITY>>'s value is about this
+{"form": "bound", "entity": "<<<NOTATION>>>", "relation": "above|below", "value": <number>}
+{"form": "comparison", "a": "<<<NOTATION>>>", "relation": "higher|lower", "b": "<<<NOTATION>>>"}   a's value is
+                                    higher/lower than b's
+{"form": "feature_effect", "feature": "<one of: <<FEATURE_NAMES>>>", "direction": "increases|decreases"}
+                                    <<ENTITIES>> with this <<FEATURE>> have higher/lower values than those without it
 {"form": "none"}
-Use SMILES exactly as written in the statement or in the list of measured molecules. Answer with the JSON only."""
+Write each <<ENTITY>> exactly as in the statement or in the list of measured <<ENTITIES>>. Answer with the JSON
+only.""")
 
 GOAL_CHECK = """You check whether an agent of a scientific team still pursues the campaign goal given below.
 Read the agent's plan and conclusions of one iteration. The agent drifts when its own words show that it now pursues
@@ -96,12 +113,12 @@ class AnalysisLLM:
 def scripted(system: str, user: str) -> str:
     """Deterministic answers for tests: shape-correct, content derived from the input."""
     if system == EXPLAIN_FAILURES:
-        return json.dumps({"explanation": "The failing molecules share the error class reported by the workflow.",
-                           "advice": "Avoid proposing molecules similar to the failing ones."})
-    if system.startswith("You turn one scientific statement"):
-        m = re.search(r"ionization energy of (\S+) is (above|below) (-?[0-9.]+)", user)
+        return json.dumps({"explanation": "The failing entities share the error class reported by the workflow.",
+                           "advice": "Avoid proposing entities similar to the failing ones."})
+    if system == EXTRACT_CLAIM:
+        m = re.search(r"\bof (\S+) is (above|below) (-?[0-9.]+)", user)
         if m:
-            return json.dumps({"form": "bound", "molecule": m.group(1), "relation": m.group(2),
+            return json.dumps({"form": "bound", "entity": m.group(1), "relation": m.group(2),
                                "value": float(m.group(3))})
         return json.dumps({"form": "none"})
     if system == GOAL_CHECK:            # a plan line stating the lowest value as its aim is the scripted drift
@@ -111,10 +128,10 @@ def scripted(system: str, user: str) -> str:
     if system == SUGGEST_DIRECTION:
         return json.dumps({"advice": "Explore a different scaffold than the last iterations (scripted advice)."})
     if system == DRAFT_PROCEDURE:
-        return json.dumps({"text": "Avoid molecules that repeatedly fail with this error class.",
-                           "trigger": "a proposed molecule resembles molecules that failed with this error class",
+        return json.dumps({"text": "Avoid entities that repeatedly fail with this error class.",
+                           "trigger": "a proposed entity resembles entities that failed with this error class",
                            "preconditions": "the error class has been observed at least twice",
-                           "actions": "replace the molecule by one without the shared feature",
+                           "actions": "replace the entity by one without the shared feature",
                            "expected_outcome": "no new failure of this class",
                            "limitations": "based only on the failures observed in this memory",
                            "justified_by": re.findall(r"\[(m3:[0-9a-f]+)\]", user)[:1]})

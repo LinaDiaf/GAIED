@@ -17,6 +17,7 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT]
+os.environ.setdefault("PGMEM_DOMAIN", "domains.chemistry")   # the GAIED case study
 HOST, PORT = os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379"))
 
 
@@ -30,7 +31,7 @@ def online_settings(tmp: str) -> str:
 
 
 def test_online_stream_receives_tasks_during_the_run():
-    from pgmem.provenance import StreamProvenance, smiles_of
+    from pgmem.provenance import StreamProvenance, entity_of
     tmp = tempfile.mkdtemp()
     settings = online_settings(tmp)
     src = StreamProvenance(HOST, PORT)
@@ -54,7 +55,7 @@ def test_online_stream_receives_tasks_during_the_run():
             got += src.poll()
             time.sleep(0.5)
         assert proc.poll() is None, "the producer ended before the records arrived: not an online test"
-        assert sorted(smiles_of(r) for r in got) == ["C", "CC", "CCC"], got
+        assert sorted(entity_of(r) for r in got) == ["C", "CC", "CCC"], got
         print(f"     received {len(got)} tasks {time.time() - t0:.1f} s after start, producer still running")
     finally:
         proc.wait(timeout=60)

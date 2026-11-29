@@ -18,6 +18,7 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "docker")]
+os.environ.setdefault("PGMEM_DOMAIN", "domains.chemistry")   # the GAIED case study
 
 
 def install_xtb_stub() -> None:
@@ -99,7 +100,7 @@ def main() -> int:
             store.graph.outgoing(e.id, ["SUPPORTED_BY"]) for e in store.all("M3")),
         "results and failures are PART_OF their attempt": all(
             store.graph.outgoing(e.id, ["PART_OF"]) for e in m1 + [x for x in m2 if x.kind == "failure"]),
-        "results are ABOUT their molecule": all(store.molecules_of(e.id) for e in m1),
+        "results are ABOUT their molecule": all(store.entities_of(e.id) for e in m1),
         "second agent reused the first agent's results": len(reused) > 0,
         "analysis agent wrote diagnoses": any(e.kind == "diagnosis" for e in m2),
         "recurring failures produced a procedure (M4) DERIVED_FROM them": bool(store.all("M4")) and all(
@@ -110,8 +111,8 @@ def main() -> int:
         "statements received a verdict": bool(store.all_verifications()),
         "agents consulted the memory on demand (query_memory tool)": any(
             b.get("event") == "memory_query" for _, b in store.r.xrange(store._k("events"))),
-        "prompts received task-related results (context events with molecules)": any(
-            b.get("event") == "context" and json.loads(b["payload"])["molecules"]
+        "prompts received task-related results (context events with entities)": any(
+            b.get("event") == "context" and json.loads(b["payload"])["entities"]
             for _, b in store.r.xrange(store._k("events"))),
     }
     # two agents with the same seed at the same time: the lock must prevent simultaneous duplicate computations

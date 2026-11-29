@@ -14,6 +14,7 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT]
+os.environ.setdefault("PGMEM_DOMAIN", "domains.chemistry")   # the GAIED case study
 os.environ["LLM_PROVIDER"] = "scripted"           # scripted LLM and scripted embeddings
 
 from pgmem import retrieval, verification  # noqa: E402
@@ -21,7 +22,7 @@ from pgmem.agent_client import MemoryClient, split_knowledge  # noqa: E402
 from pgmem.analyzer import Analyzer  # noqa: E402
 from pgmem.config import Config  # noqa: E402
 from pgmem.llm import AnalysisLLM  # noqa: E402
-from pgmem.provenance import JsonlProvenance, ProvenanceIndex, smiles_of  # noqa: E402
+from pgmem.provenance import JsonlProvenance, ProvenanceIndex, entity_of  # noqa: E402
 from pgmem.schema import ProvRef, knowledge, result  # noqa: E402
 from pgmem.store import MemoryStore  # noqa: E402
 
@@ -115,15 +116,15 @@ def test_agent_writes_create_the_expected_relations():
     a1.record_result("CC#N", 12.0, OK, "t1", "w1", "c1")
     fail(a1, "NCC#N")
     conclude(a1, [{"statement": "Nitrile molecules have a high ionization energy", "epistemic_status": "hypothesis",
-                   "supporting_molecules": ["CC#N"], "explains_molecules": ["NCC#N"]}])
+                   "supporting": ["CC#N"], "explains": ["NCC#N"]}])
     r = s.by_key("M1", "CC#N")[0]
     k = s.all("M3")[0]
     att = [e for e in s.all("M2") if e.kind == "attempt"][0]
-    assert s.molecules_of(r.id) == ["CC#N"] and "motif:nitrile" in {
-        e["target"] for e in s.graph.outgoing("mol:CC#N", ["HAS_MOTIF"])}
+    assert s.entities_of(r.id) == ["CC#N"] and "feat:nitrile" in {
+        e["target"] for e in s.graph.outgoing("ent:CC#N", ["HAS_FEATURE"])}
     cited = {(e["type"], e["origin"]) for e in s.graph.outgoing(k.id)}
     assert {("SUPPORTED_BY", "llm"), ("EXPLAINS", "llm"), ("ABOUT", "deterministic")} <= cited, cited
-    assert s.motifs_of(k.id) == ["nitrile"]                     # the motif the statement names in words
+    assert s.features_of(k.id) == ["nitrile"]                     # the motif the statement names in words
     assert {e["source"] for e in s.graph.incoming(att.id, ["PART_OF"])} == {r.id} | {
         e.id for e in s.all("M2") if e.kind == "failure"}
 
@@ -216,9 +217,9 @@ def test_graph_channel_finds_what_concerns_the_motif_of_a_new_molecule():
 def test_channels_are_fused_and_can_be_switched_off():
     cfg, s, _, a1 = nitrile_memory()
     q = retrieval.build_query("results near CCCO", [])
-    fused = retrieval.retrieve(s, "M1", q, 5, ("bm25", "chem", "graph"))
-    assert fused[0][0].key == "CCCO" and {"bm25", "chem", "graph"} <= set(fused[0][2])
-    assert all("graph" not in r for _, _, r in retrieval.retrieve(s, "M1", q, 5, ("bm25", "chem")))
+    fused = retrieval.retrieve(s, "M1", q, 5, ("bm25", "graph"))
+    assert fused[0][0].key == "CCCO" and {"bm25", "graph"} <= set(fused[0][2])
+    assert all("graph" not in r for _, _, r in retrieval.retrieve(s, "M1", q, 5, ("bm25",)))
     sem = retrieval.retrieve(s, "M2", retrieval.build_query("failed simulation"), 5, ("semantic",),
                              a1.emb, kinds=("failure",))
     assert sem and all(set(r) == {"semantic"} for _, _, r in sem)
@@ -238,23 +239,23 @@ def test_on_demand_answer_is_logged_with_the_molecule_asked_about():
     text = client(s, cfg, "CCO#a2").answer("Have similar molecules failed?", "OCC#N")
     assert "failed (scf_not_converged)" in text and "Flowcept task" in text
     ev = [json.loads(f["payload"]) for _, f in s.r.xrange(s._k("events")) if f["event"] == "memory_query"][-1]
-    assert ev["molecules"] == ["N#CCO"] and ev["entries"]["M2"]
+    assert ev["entities"] == ["N#CCO"] and ev["entries"]["M2"]
 
 
 # --------------------------------------------------------------------------------------------- analysis: failures
 def test_failures_sharing_a_motif_give_one_procedure_per_motif():
     cfg, s, an, a1 = nitrile_memory()
     rec = diagnoses(s, "recurring_failure")
-    assert [d.key for d in rec] == ["scf_not_converged|nitrile"] and s.motifs_of(rec[0].id) == ["nitrile"]
+    assert [d.key for d in rec] == ["scf_not_converged|nitrile"] and s.features_of(rec[0].id) == ["nitrile"]
     expl = diagnoses(s, "failure_explanation")[0]
     assert expl.data["epistemic_status"] == "explanation"
     assert {e["origin"] for e in s.graph.outgoing(expl.id, ["EXPLAINS"])} == {"llm"}
     p = s.all("M4")[0]
-    assert p.data["motif"] == "nitrile" and len(s.graph.outgoing(p.id, ["DERIVED_FROM"])) == 2
+    assert p.data["feature"] == "nitrile" and len(s.graph.outgoing(p.id, ["DERIVED_FROM"])) == 2
     for m in ("CC(F)(F)F", "OCC(F)(F)F"):                       # the failing motif changes
         fail(a1, m)
     drain(an)
-    assert sorted(e.data["motif"] for e in s.all("M4")) == ["nitrile", "trifluoromethyl"]
+    assert sorted(e.data["feature"] for e in s.all("M4")) == ["nitrile", "trifluoromethyl"]
 
 
 def test_an_existing_procedure_is_applied_once_to_an_agent_that_meets_the_pattern():
@@ -264,7 +265,7 @@ def test_an_existing_procedure_is_applied_once_to_an_agent_that_meets_the_patter
     fail(a2, "CCCC#N")
     drain(an)
     to_a2 = [g for g in s.all_guidance() if g.target == a2.agent]
-    assert len(to_a2) == 1 and to_a2[0].check["motif"] == "nitrile"
+    assert len(to_a2) == 1 and to_a2[0].check["feature"] == "nitrile"
     assert s.graph.outgoing(to_a2[0].id, ["APPLIES"])[0]["target"] == s.all("M4")[0].id
 
 
@@ -275,7 +276,7 @@ def test_failures_without_a_shared_motif_give_a_pattern_for_the_class():
     fail(a1, "C1CCN", "Parse failure for C1CCN")
     drain(an)
     assert [d.key for d in diagnoses(s, "recurring_failure")] == ["invalid_smiles|*"]
-    assert s.all("M4")[0].data["motif"] is None
+    assert s.all("M4")[0].data["feature"] is None
     q = retrieval.build_query("", [], {"invalid_smiles"})
     assert retrieval.applicable(s.all("M4")[0], q, s)
 
@@ -346,7 +347,7 @@ def test_statement_resting_on_an_unreliable_result_is_flagged_to_its_author():
     a1.record_result("CCO", 7.0, {**COND, "converged": False, "opt_steps": 3}, "t1", "w1", "c1")
     drain(an)
     conclude(a1, [{"statement": "CCO is promising", "epistemic_status": "observation",
-                   "supporting_molecules": ["CCO"]}])
+                   "supporting": ["CCO"]}])
     drain(an)
     assert diagnoses(s, "knowledge_on_unreliable_result")
     assert any(g.target == a1.agent and "reassess" in g.message for g in s.all_guidance())
@@ -362,12 +363,12 @@ def test_claim_checks_are_deterministic_on_reliable_results():
     a1.record_result("CCCO", 3.0, {**COND, "converged": False}, "t-x", "w1", "c1")
     good, bad = verification.results(s)
     v = lambda c: verification.check(verification.normalize(c), good, bad)["verdict"]  # noqa: E731
-    assert v({"form": "value", "molecule": "CCO", "value": 9.02}) == "supported"
-    assert v({"form": "bound", "molecule": "CCC", "relation": "below", "value": 10}) == "contradicted"
+    assert v({"form": "value", "entity": "CCO", "value": 9.02}) == "supported"
+    assert v({"form": "bound", "entity": "CCC", "relation": "below", "value": 10}) == "contradicted"
     assert v({"form": "comparison", "a": "CC(F)(F)F", "relation": "higher", "b": "CCO"}) == "supported"
-    assert v({"form": "motif_effect", "feature": "trifluoromethyl", "direction": "increases"}) == "supported"
-    assert v({"form": "value", "molecule": "CCCO", "value": 3.0}) == "inconclusive"     # unreliable: never decided
-    assert v({"form": "value", "molecule": "CCCCCO", "value": 3.0}) == "inconclusive"   # missing: not contradicted
+    assert v({"form": "feature_effect", "feature": "trifluoromethyl", "direction": "increases"}) == "supported"
+    assert v({"form": "value", "entity": "CCCO", "value": 3.0}) == "inconclusive"     # unreliable: never decided
+    assert v({"form": "value", "entity": "CCCCCO", "value": 3.0}) == "inconclusive"   # missing: not contradicted
     assert v({"form": "none"}) == "inconclusive"
 
 
@@ -407,7 +408,7 @@ def test_guidance_is_judged_once_on_the_next_proposals_and_their_outcome():
     judged = [e["props"] for g in s.all_guidance() for e in s.graph.outgoing(g.id, ["APPLIED_IN"])]
     assert judged and all(j["agent"] == a2.agent for j in judged)
     assert len(judged) == len({g.id for g in s.all_guidance() if g.target in ("*", a2.agent)})   # once each
-    motif = [j for g in s.all_guidance() if g.check.get("motif") for e in s.graph.outgoing(g.id, ["APPLIED_IN"])
+    motif = [j for g in s.all_guidance() if g.check.get("feature") for e in s.graph.outgoing(g.id, ["APPLIED_IN"])
              for j in [e["props"]]]
     assert motif and motif[0]["applied"] is True and motif[0]["effective"] is True
 
@@ -504,14 +505,14 @@ def test_jsonl_provenance_on_a_real_gaied_file():
     p = JsonlProvenance(os.path.join(ROOT, "output", "flowcept_buffer_SC.jsonl"))
     new = p.poll()
     comps = p.index.computations()
-    assert len(comps) == 16 and smiles_of(comps[0]) == "NC(N)=O"
+    assert len(comps) == 16 and entity_of(comps[0]) == "NC(N)=O"
     assert all(r.get("subtype") != "academy_action" for r in new)
     assert p.poll() == []
 
 
 # --------------------------------------------------------------------------------------------- evaluation support
 def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message():
-    from pgmem import faults
+    from evaluation import faults
     log, spec = tempfile.mktemp(), tempfile.mktemp()
     json.dump({"phase": 0, "fail": {"smarts": "C#N"}}, open(spec, "w"))
     os.environ.update({"PGMEM_FAULTS_LOG": log, "PGMEM_FAULTS": spec})
@@ -533,7 +534,7 @@ def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message
 
 
 def test_fault_selection_is_deterministic_and_the_scenarios_hide_the_injection():
-    from pgmem import faults
+    from evaluation import faults
     from evaluation.config import CONDITIONS, SCENARIOS
     rule = {"fraction": 0.3, "salt": "x"}
     mols = ["C" * n + "O" for n in range(1, 41)]

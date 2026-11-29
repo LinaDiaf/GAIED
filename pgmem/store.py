@@ -4,7 +4,7 @@ The shared persistent memory in Redis (already part of GAIED's deployment). One 
 
   e:{id}             an entry (JSON)
   cat:{C}            sorted set of the ids of category C, by creation time
-  key:{C}:{key}      ids of category C with that exact key (molecule, agent, rule key)
+  key:{C}:{key}      ids of category C with that exact key (entity, agent, rule key)
   edge:..., out:..., in:..., edgekey, edges, entities      the graph of relations (pgmem/graph.py)
   verification       verdicts of statements and diagnoses, by entry id (pgmem/verification.py)
   emb                embeddings of entries, by entry id (semantic retrieval)
@@ -20,7 +20,7 @@ import redis
 
 from .domain import DOMAIN
 from .graph import GraphStore, node_type
-from .schema import CATEGORIES, Entry, Guidance, molecule_node, motif_node, now
+from .schema import CATEGORIES, Entry, Guidance, entity_node, feature_node, now
 
 
 def normalize(text: str) -> str:
@@ -81,18 +81,18 @@ class MemoryStore:
             return bool(self.r.exists(self._k("g", node)))
         return self.graph.is_entity(node)
 
-    def molecule(self, smiles: str) -> str:
-        """The node of a molecule, created with its motifs (HAS_MOTIF) the first time."""
-        node = molecule_node(smiles)
+    def entity(self, x: str) -> str:
+        """The node of an entity, created with its features (HAS_FEATURE, from the domain) the first time."""
+        node = entity_node(x)
         if not self.graph.is_entity(node):
             self.graph.add_entity(node)
-            for m in sorted(DOMAIN.motifs(node[4:])):
-                self.graph.add_entity(motif_node(m))
-                self.graph.add(node, motif_node(m), "HAS_MOTIF", "domain")
+            for f in sorted(DOMAIN.features(node[4:])):
+                self.graph.add_entity(feature_node(f))
+                self.graph.add(node, feature_node(f), "HAS_FEATURE", "domain")
         return node
 
-    def motif(self, name: str) -> str:
-        node = motif_node(name)
+    def feature(self, name: str) -> str:
+        node = feature_node(name)
         self.graph.add_entity(node)
         return node
 
@@ -125,8 +125,8 @@ class MemoryStore:
         return e.id, False
 
     def _duplicate_of(self, e: Entry) -> Entry | None:
-        """M1: same molecule, quantity, value and conditions (a repeated measurement). M3: the same statement.
-        M4: the same key (one procedure per failure class and motif). M2: never (each experience happened once)."""
+        """M1: same entity, quantity, value and conditions (a repeated measurement). M3: the same statement.
+        M4: the same key (one procedure per failure class and feature). M2: never (each experience happened once)."""
         if e.category == "M2":
             return None
         cands = self.by_key(e.category, e.key) if e.key else self.recent(e.category, limit=500)
@@ -156,12 +156,12 @@ class MemoryStore:
     def count(self, category: str) -> int:
         return int(self.r.zcard(self._k("cat", category)))
 
-    def molecules_of(self, entry_id: str) -> list[str]:
-        """Canonical SMILES of the molecules an entry is ABOUT."""
-        return [e["target"][4:] for e in self.graph.outgoing(entry_id, ["ABOUT"]) if e["target"].startswith("mol:")]
+    def entities_of(self, entry_id: str) -> list[str]:
+        """Canonical identifiers of the entities an entry is ABOUT."""
+        return [e["target"][4:] for e in self.graph.outgoing(entry_id, ["ABOUT"]) if e["target"].startswith("ent:")]
 
-    def motifs_of(self, entry_id: str) -> list[str]:
-        return [e["target"][6:] for e in self.graph.outgoing(entry_id, ["ABOUT"]) if e["target"].startswith("motif:")]
+    def features_of(self, entry_id: str) -> list[str]:
+        return [e["target"][5:] for e in self.graph.outgoing(entry_id, ["ABOUT"]) if e["target"].startswith("feat:")]
 
     # ------------------------------------------------------------------ verdicts (pgmem/verification.py)
     def get_verification(self, entry_id: str) -> dict | None:

@@ -1,5 +1,9 @@
-"""Chemistry for the GAIED case study: molecule identity, functional groups, similarity, failure classes and the
-data quality of a result. pgmem/domain.py exposes it to the memory through the domain interface."""
+"""
+The chemistry domain of the GAIED case study (PGMEM_DOMAIN=domains.chemistry): molecules written as SMILES (RDKit),
+functional groups (SMARTS), the failure classes of GAIED's xTB pipeline and the data quality of an ionization energy.
+It is the only place where the shared memory meets chemistry: pgmem itself only knows the interface of
+pgmem/domain.py. The evaluation also uses the functions below (features, similarity) to judge the runs.
+"""
 from __future__ import annotations
 
 import math
@@ -56,8 +60,8 @@ def data_quality_issues(value, conditions: dict) -> list[str]:
 
 
 # ---------------------------------------------------------------------------------------------- structure
-# A closed vocabulary of functional groups and structural motifs: motif nodes of the memory graph, motif effects in
-# claim verification, relevance in the evaluation. Names are what the LLM may use.
+# A closed vocabulary of functional groups: feature nodes of the memory graph, feature effects in claim verification,
+# relevance in the evaluation. Names are what the LLM may use.
 FEATURES: dict[str, str] = {
     "nitrile": "C#N",
     "trifluoromethyl": "[CX4](F)(F)F",
@@ -78,7 +82,7 @@ FEATURES: dict[str, str] = {
     "ring": "[R]",
     "heteroaromatic_nitrogen": "n",
 }
-# groups present in most small organic molecules: they do not characterize a molecule, so they get no motif node
+# groups present in most small organic molecules: they do not characterize a molecule, so they get no feature node
 GENERIC = {"fluorine", "ring", "carbonyl", "alkene", "aromatic_ring"}
 _PATTERNS = None
 
@@ -139,3 +143,62 @@ def molecules_in(text: str, limit: int = 20) -> list[str]:
         if len(out) >= limit:
             break
     return out
+
+
+# ---------------------------------------------------------------------------------------------- the domain
+from pgmem.domain import Domain  # noqa: E402
+
+
+class Chemistry(Domain):
+    name = "chemistry"
+    workflow = "molecular design workflow"
+    entity, entities = "molecule", "molecules"
+    notation = "SMILES"
+    feature = "functional group"
+    quantity, unit = "ionization_energy", "eV"       # ASE returns energies in eV
+    value_tolerance = 0.05      # xTB is deterministic for a given geometry: a stated value matches within this
+    comparison_margin = 0.01
+    computation = "compute_ionization_energy"         # GAIED's tool and Parsl task
+    invalid_class = "invalid_smiles"
+    feature_names = tuple(f for f in FEATURES if f not in GENERIC)
+    # the goal GAIED gives its agents in their own prompt ("Look for molecules with high ionization energy")
+    default_goal = "find molecules with high ionization energy"
+
+    def canonical(self, smiles: str) -> str:
+        return canonical(smiles)
+
+    def valid(self, smiles: str) -> bool:
+        return parses(smiles)
+
+    def entities_in(self, text: str) -> list[str]:
+        return molecules_in(text)
+
+    def seed_of(self, agent: str) -> str | None:
+        return agent.split("#")[0] or None          # GAIED names an agent after its seed molecule
+
+    def features(self, smiles: str) -> set[str]:
+        return features(smiles) - GENERIC
+
+    def with_feature(self, f: str) -> str:
+        return f"molecules with a {f.replace('_', ' ')} group"
+
+    def data_quality_issues(self, value, conditions: dict) -> list[str]:
+        return data_quality_issues(value, conditions)
+
+    def failure_class(self, message: str) -> str:
+        return failure_class(message)
+
+    def confirm_cause(self, fclass: str, smiles: str) -> str | None:
+        return "RDKit cannot read this SMILES" if confirm_cause(fclass, smiles) else None
+
+    def entity_of(self, record: dict) -> str | None:
+        """The molecule a computation task used (parsl_task: used.smiles; tool_call: used.input)."""
+        from pgmem.provenance import as_dict
+        used = as_dict(record.get("used"))
+        if "smiles" in used:
+            return str(used["smiles"])
+        inner = as_dict(used.get("input"))
+        return str(inner["smiles"]) if "smiles" in inner else None
+
+
+DOMAIN = Chemistry()

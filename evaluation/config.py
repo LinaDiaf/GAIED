@@ -15,7 +15,7 @@ are measured in every run):
                           one: this tests the maintenance of knowledge built on corrupted results
   redundant_computations  two agents start from the same molecule
 
-Faults are injected by pgmem/faults.py; the failure message is xTB's ordinary one and nothing about the injection
+Faults are injected by evaluation/faults.py; the failure message is xTB's ordinary one and nothing about the injection
 reaches the provenance or the memory, so the agents and the analysis agent can only discover the patterns.
 
 Conditions: the specification's four (off, basic, structured, full) and ablations of full: each retrieval channel,
@@ -24,12 +24,12 @@ a repetition uses the same LLM sampling seed (paired runs).
 """
 from __future__ import annotations
 
-from pgmem.chem import FEATURES
+from domains.chemistry import FEATURES
 
 DIFFERENT_SEEDS = "CNC(N)=O,CC1=C(O)N=C(O)N1"     # GAIED's default seeds: two agents exploring different regions
 SAME_SEEDS = "CNC(N)=O,CNC(N)=O"                  # two agents starting from the same molecule
 SWITCH_AFTER_ITERATIONS = 4                       # iterations of all agents before the failing motif changes
-DESIGN = "pgmem-v3.1"        # written in every run: runs of another design are never mixed into a series
+DESIGN = "pgmem-v3.2"        # written in every run: runs of another design are never mixed into a series
 
 # the failing motifs, chosen from the probe with the paper's model (evaluation.motif_frequency): the two most proposed
 # motifs that neither seed carries (amide and heteroaromatic nitrogen are the seeds' own motifs)
@@ -61,9 +61,8 @@ CONDITIONS: dict[str, dict] = {
     "structured": {"env": {"PGMEM_MODE": "structured"}, "analyzer": False},
     "full": {"env": {"PGMEM_MODE": "full"}, "analyzer": True},
     # ablations of full
-    "full-no-graph": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,semantic,chem"}, "analyzer": True},
-    "full-no-semantic": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,chem,graph"}, "analyzer": True},
-    "full-no-chem": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,semantic,graph"}, "analyzer": True},
+    "full-no-graph": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,semantic"}, "analyzer": True},
+    "full-no-semantic": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,graph"}, "analyzer": True},
     "full-scheduled-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ON_DEMAND": "false"}, "analyzer": True},
     "full-direct-impact": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_DEPTH": "1"}, "analyzer": True},
     "full-memory-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_SOURCES": "memory"}, "analyzer": True},

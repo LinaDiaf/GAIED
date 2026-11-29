@@ -16,6 +16,8 @@ import os
 import threading
 from collections import OrderedDict
 
+from .domain import DOMAIN
+
 RELEVANT_SUBTYPES = {"tool_call", "parsl_task", "llm_call", "langgraph_node", "academy_lifecycle"}
 
 
@@ -42,17 +44,15 @@ def as_float(v) -> float | None:
         return None
 
 
-def smiles_of(rec: dict) -> str | None:
-    """The molecule a computation task used (parsl_task: used.smiles; tool_call: used.input)."""
-    used = as_dict(rec.get("used"))
-    if "smiles" in used:
-        return str(used["smiles"])
-    inner = as_dict(used.get("input"))
-    return str(inner["smiles"]) if "smiles" in inner else None
+def entity_of(rec: dict) -> str | None:
+    """The entity a computation record used (read by the domain)."""
+    return DOMAIN.entity_of(rec)
 
 
 def is_computation(rec: dict) -> bool:
-    return rec.get("activity_id") == "compute_ionization_energy" and rec.get("subtype") in ("tool_call", "parsl_task")
+    """A computation of the domain's quantity (its tool call or its task)."""
+    return DOMAIN.computation is not None and rec.get("activity_id") == DOMAIN.computation \
+        and rec.get("subtype") in ("tool_call", "parsl_task")
 
 
 def is_relevant(rec: dict) -> bool:
@@ -92,14 +92,14 @@ class ProvenanceIndex:
     def downstream(self, task_id: str) -> list[dict]:
         """Tasks that may have used the output of `task_id`: its children (parent_task_id), and, because GAIED keeps
         results in the agent's LangGraph state, the later LangGraph nodes of the agent's graph workflow (found
-        through the tool_call record of the same molecule)."""
+        through the tool_call record of the same entity)."""
         src = self.get(task_id)
         if src is None:
             return []
         recs = self.records()
         out = {r["task_id"]: r for r in recs if r.get("parent_task_id") == task_id}
-        smi, end = smiles_of(src), as_float(src.get("ended_at")) or 0.0
-        graph_wfs = {r.get("workflow_id") for r in recs if r.get("subtype") == "tool_call" and smiles_of(r) == smi
+        ent, end = entity_of(src), as_float(src.get("ended_at")) or 0.0
+        graph_wfs = {r.get("workflow_id") for r in recs if r.get("subtype") == "tool_call" and entity_of(r) == ent
                      and r.get("campaign_id") == src.get("campaign_id")}
         if src.get("subtype") == "tool_call":
             graph_wfs.add(src.get("workflow_id"))

@@ -10,6 +10,7 @@ import time
 import traceback
 
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
+os.environ.setdefault("PGMEM_DOMAIN", "domains.chemistry")   # the GAIED case study
 
 from pgmem.schema import ProvRef, failure, knowledge, procedure, result  # noqa: E402
 from pgmem.store import MemoryStore  # noqa: E402
@@ -63,7 +64,7 @@ def test_contradiction_and_association_are_not_dependencies():
     r, k, _, _ = chain(s)
     r2, _ = s.add(result("CCC#N", "ionization_energy", 8.0, "eV", COND, "a1", ProvRef(task_id="t2")))
     s.link(k, r2, "CONTRADICTED_BY", "verification")
-    s.link(r2, s.molecule("CCC#N"), "ABOUT", "a1")
+    s.link(r2, s.entity("CCC#N"), "ABOUT", "a1")
     assert s.graph.dependents(r2) == []                  # what contradicts a statement is not something it rests on
     assert {x.node for x in s.graph.dependents(r)} >= {k}
 
@@ -104,12 +105,12 @@ def test_deletion_leaves_consistent_indexes():
 
 def test_molecule_nodes_carry_their_specific_motifs():
     s = store()
-    node = s.molecule("NC(=O)C(F)(F)F")
-    motifs = {e["target"] for e in s.graph.outgoing(node, ["HAS_MOTIF"])}
-    assert motifs == {"motif:trifluoromethyl", "motif:amide"}, motifs     # generic groups (carbonyl...) left out
-    s.molecule("NC(=O)C(F)(F)F")
+    node = s.entity("NC(=O)C(F)(F)F")
+    motifs = {e["target"] for e in s.graph.outgoing(node, ["HAS_FEATURE"])}
+    assert motifs == {"feat:trifluoromethyl", "feat:amide"}, motifs     # generic groups (carbonyl...) left out
+    s.entity("NC(=O)C(F)(F)F")
     assert len(s.graph.outgoing(node)) == 2                                 # created once
-    assert s.exists(node) and s.exists("motif:amide") and not s.exists("mol:CCO")
+    assert s.exists(node) and s.exists("feat:amide") and not s.exists("ent:CCO")
 
 
 def test_entries_hold_no_relations():

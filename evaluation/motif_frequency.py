@@ -14,8 +14,8 @@ import os
 import sys
 from collections import Counter
 
-from pgmem import chem
-from pgmem.provenance import smiles_of
+from domains import chemistry as chem
+from pgmem.provenance import entity_of
 
 
 def main(series_dir: str) -> None:
@@ -28,7 +28,7 @@ def main(series_dir: str) -> None:
                     or r.get("task_id") in seen:
                 continue
             seen.add(r.get("task_id"))
-            smiles = smiles_of(r) or ""
+            smiles = entity_of(r) or ""
             if not chem.parses(smiles):
                 invalid += 1
                 continue
