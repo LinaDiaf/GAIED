@@ -7,13 +7,13 @@ Controlled evaluation of `pgmem` with GAIED as the case study. The design is in 
 
 | | `off` | `basic` | `structured` | `full` |
 |---|---|---|---|---|
-| Results shared and reused (M1), per-molecule lock | | yes | yes | yes |
-| Team's measured molecules listed at experiment selection | | yes | yes, with failures | yes, with failures |
-| Graph memory written by the agents (M2-M4, relations) | | | yes | yes |
-| Retrieved memory sections in `plan`, `critique`, `update`; `query_memory` tool | | | yes | yes |
-| Analysis agent (diagnoses, verdicts, procedures, guidance) | | | | yes |
+| Observations shared and reused (S1), per-molecule lock | | yes | yes | yes |
+| Team's computed molecules listed at experiment selection | | yes | yes, with failures | yes, with failures |
+| Experiences written by the agents (S2: attempts, statements), relations | | | yes | yes |
+| Routed memory sections in `plan`, `critique`, `update`; `query_memory` tool | | | yes (S1, S2) | yes (S1-S5) |
+| Analysis agent: judgments (S3), consolidation (S4), guidance (S5) | | | | yes |
 
-`structured` and `full` differ only by the analysis agent.
+`structured` and `full` differ only by the analysis agent and the spaces it writes.
 
 Ablations of `full`:
 
@@ -22,6 +22,8 @@ Ablations of `full`:
 | `full-no-graph` | the graph channel of retrieval |
 | `full-no-semantic` | the semantic (embedding) channel |
 | `full-scheduled-only` | the `query_memory` tool: memory only at fixed points |
+| `full-no-consolidation` | no promotion to S4: judgments and guidance only (does consolidated knowledge help?) |
+| `full-no-routing` | every node reads every section (does routing by node help?) |
 | `full-direct-impact` | the analysis agent follows what rests on a node one step only (`PGMEM_ANALYSIS_DEPTH=1`) |
 | `full-memory-only` | the analysis agent does not read provenance |
 | `full-provenance-only` | the analysis agent does not analyze memory events (the judgement of guidance is kept) |
@@ -46,6 +48,14 @@ The switch of `motif_failures` happens after the same number of agent iterations
 decision budget). Inefficient exploration is measured in every run. Motifs, fractions, offset and switch point are
 parameters of the design.
 
+## Warm start
+
+`python -m evaluation.run_series <series> --warm-start <run>/memory.json` replays the observations (S1) and
+statements (S2) of an earlier run into every memory condition before the agents start; the analysis agent judges and
+consolidates them first (judgments, facts and guidance are derived again, not copied). It tests the use of
+consolidated knowledge without waiting for a memory to fill, the way a memory serves from one campaign to the next.
+Conditions without a memory start empty, as always.
+
 ## Paired runs
 
 Every condition of a repetition uses the same LLM sampling seed (`LLM_SEED`, 1000 + repetition), scenario, code
@@ -63,11 +73,12 @@ Ground truth comes from Flowcept's provenance and the fault log, never from the 
 | Inefficient exploration | proposals of a molecule whose computation had already ended; proposals of molecules the memory had just shown |
 | Repeated technical failures | failed computations of a molecule that had already failed |
 | Learning and adaptation (`motif_failures`) | failing-motif share of the proposals in each half of each phase; failures per phase; old motif's share after the change; computations until the change is diagnosed; old failure guidance delivered after the change |
-| Diagnostic accuracy | precision and recall of each rule against its ground truth (redundant molecules, molecules failing twice, the injected failing motifs, non-converged results, corrupted results revealed by a contradiction, iterations with known proposals); correctness of causes confirmed by RDKit. For deterministic rules these mostly verify the implementation. Goal drift has no ground truth: its counts (`goal_drift_detected`, `moving_away_detected`, and `goal_drift_unquoted`, the drifts reported by the LLM whose quote is not in the agent's text) are read with the sentences the diagnoses quote |
-| Procedures | procedures and motifs; procedures justified by knowledge; judged, applied, effective, not effective; a procedure diagnosed as no longer effective |
-| Interventions | guidance delivered, applied, not applied, effective, not effective (`APPLIED_IN` edges), overall and by the rule that produced it |
-| Knowledge maintenance | statements resting on corrupted results and the share flagged; entries flagged through the graph (depth > 1); verdicts; statements contradicted by the true values; verdicts changed by corrupted results |
-| Retrieval | share of retrieved entries relevant to the task (scheduled and on demand); entries found by each channel. An entry is relevant when it is about one of the task's molecules, a similar one (Tanimoto >= 0.4), or a specific motif of them. A structural criterion of the evaluation (chemistry), independent of the retrieval channels, not an expert judgement |
+| Diagnostic accuracy | precision and recall of each rule against its ground truth (redundant molecules, the injected failing motifs warned at two failures and consolidated at k as failure boundaries, non-converged results, corrupted results revealed by an anomaly flag or a contradiction, iterations with known proposals); correctness of causes confirmed by RDKit. For deterministic rules these mostly verify the implementation. Goal drift has no ground truth: its counts (`goal_drift_detected`, `moving_away_detected`, and `goal_drift_unquoted`, the drifts reported by the LLM whose quote is not in the agent's text) are read with the sentences the diagnoses quote |
+| Consolidation | facts promoted to S4 (failure boundaries, feature effects), facts withdrawn, time to the first promotion |
+| Procedures | procedures and motifs; procedures justified by facts; shown, assessed, applied, effective, not effective; withdrawn as no longer effective |
+| Interventions | guidance delivered, applied, not applied, effective, not effective (assessment judgments), overall and by the rule that produced it |
+| Knowledge maintenance | statements resting on corrupted results and the share flagged; retractions; verdicts; statements contradicted by the true values; verdicts changed by corrupted results |
+| Retrieval | share of retrieved nodes relevant to the task (scheduled and on demand); nodes found by each channel; contexts per node. An entry is relevant when it is about one of the task's molecules, a similar one (Tanimoto >= 0.4), or a specific motif of them. A structural criterion of the evaluation (chemistry), independent of the retrieval channels, not an expert judgement |
 | Memory use | questions asked to the memory; decisions preceded by a question |
 | Provenance | traceability (memory references resolving to a recorded task); coverage (records received online by the analysis agent / records recorded) |
 | Overhead | campaign duration; LLM calls of the agents and of the analysis agent; analysis time; how long the analysis agent's LLM tasks waited; guidance never delivered; memory size and edges (and those of origin `llm`) |
@@ -79,11 +90,11 @@ the mean and the range. With few repetitions these are small samples: difference
 
 | Series | LLM | Runs | Purpose |
 |---|---|---|---|
-| `smoke` | scripted | 4 scenarios × 11 conditions × 1 = 44 | check that everything runs (under a minute per run) |
+| `smoke` | scripted | 4 scenarios × 12 conditions × 1 = 48 | check that everything runs (under a minute per run) |
 | `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs (a motif the model rarely proposes leaves nothing to learn) |
 | `pilot` | the configured model | 4 × 4 × 1 = 16 | check the scenarios with the real model |
 | `main` | the configured model | 4 × 4 × 5 = 80 | the paper's comparison |
-| `ablations` | the configured model | 4 × 7 × 2 = 56 | contribution of each retrieval channel, on-demand access, graph depth, cross-source analysis |
+| `ablations` | the configured model | 4 × 8 × 2 = 64 | contribution of each retrieval channel, on-demand access, consolidation, routing, graph depth, cross-source analysis |
 
 The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai`
 and the variables of `docker/.env`). Each run records its provider, model and embedding model. A campaign makes

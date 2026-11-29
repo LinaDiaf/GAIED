@@ -1,33 +1,39 @@
 """
-The relations of the shared memory: typed, directed edges between nodes, stored in Redis next to the entries. This
-is the only place where a relation is stored (an entry never holds the id of another node).
+The relations of the shared memory: typed, directed edges between nodes of the five spaces (pgmem/schema.py) and the
+domain's entities and features. This is the only place where a relation is stored (a node never holds the id of
+another node).
 
-Nodes are entry ids (m1:..., m2:..., m3:..., m4:...), guidance ids (g:...) and the domain's entities and features
-(ent:<canonical identifier>, feat:<name>, pgmem/domain.py). Every edge records who created it and its origin:
-"deterministic" (computed by code: the domain's own functions, Flowcept references, a rule, a numerical check) or "llm" (proposed by a language model: an agent citing its
-evidence, an explanation). Only deterministic evidence counts in a verdict; LLM edges are shown as proposed.
+Three invariants, checked when an edge is created (MemoryStore.link):
+  ownership   an edge is written by the writer of its source node: each space only adds edges from its own nodes
+  layering    an edge points to a node that existed before its source: the graph is acyclic by construction, and
+              every interpretation reaches the observations it rests on by following edges forward
+  typing      only the (source type, relation, target type) combinations below are allowed
+Every edge also records its origin: "deterministic" (computed by code: the domain's functions, Flowcept references, a
+rule, a numerical check) or "llm" (proposed by a language model: an agent citing its evidence, an explanation). Only
+deterministic evidence counts in a verdict.
 
 Relations (source -> target), by family:
-  evidence      SUPPORTED_BY    statement or diagnosis -> result or failure that supports it
-                CONTRADICTED_BY statement -> result that contradicts it
-  dependency    DIAGNOSED_FROM  diagnosis -> what it is based on
-                DERIVED_FROM    procedure -> failures it was derived from
-                JUSTIFIED_BY    procedure -> knowledge that justifies it
-                APPLIES         guidance -> procedure or diagnosis it applies
-  association   ABOUT           entry -> entity or feature it is about
-                HAS_FEATURE     entity -> feature
-                PART_OF         result or failure -> attempt (iteration) that produced it
-                EXPLAINS        statement or diagnosis -> what it proposes to explain
-                APPLIED_IN      guidance -> the attempt in which it was judged (applied, effective)
+  association    ABOUT           obs, clm, jdg, fact, proc -> entity or feature it is about
+                 HAS_FEATURE     entity -> feature (from the domain)
+                 RAN             att -> obs computed in that iteration
+  evidence       SUPPORTED_BY    clm (cited, llm) | jdg verdict, fact (checked) -> obs
+                 CONTRADICTED_BY clm (cited, llm) | jdg verdict (checked) -> obs
+                 EXPLAINS        clm, jdg -> obs, clm it proposes to explain
+  judgment       JUDGES          jdg -> the node it is about (claim, observation, attempt, fact, procedure, guidance)
+                 BASED_ON        jdg -> what it rests on (observations, attempts, claims, other judgments)
+                 SUPERSEDES      jdg -> the earlier judgment it replaces (a new verdict on the same claim)
+  consolidation  PROMOTED_FROM   fact -> the claim, verdict, diagnosis and observations it was promoted from
+                 DERIVED_FROM    proc -> the failure boundary it was derived from
+                 JUSTIFIED_BY    proc -> a fact that justifies it
+  prescription   APPLIES         gd -> the judgment, fact or procedure it applies
 
-What rests on a node is reached by following IMPACT edges backwards: a statement rests on what supports it (not on
-what contradicts it), a procedure on its failures and its justification, guidance on what it applies. Association
-edges give context and are never propagated.
+What rests on a node is reached by following IMPACT edges backwards (dependents()): a verdict rests on the
+observations that support it, a fact on what it was promoted from, a procedure on its boundary, guidance on what it
+applies. Association edges give context and are never propagated.
 
-Redis keys (namespace pgmem:{ns}):
+Redis keys (namespace pgmem:{ns}:graph):
   edge:{id}       the edge (JSON)        out:{node} / in:{node}   ids of the edges leaving / entering a node
-  edgekey         hash "source|type|target|origin" -> edge id (one edge per relation and origin: an author
-                  may cite a result and a check may confirm it, two edges)
+  edgekey         hash "source|type|target|origin" -> edge id (one edge per relation and origin)
   edges           sorted set of all edge ids by creation time
   entities        set of the entity and feature nodes
 Creation and deletion run as Lua scripts: the edge, both indexes and the triple index change together or not at all.
@@ -42,25 +48,30 @@ from typing import Callable, Iterable
 
 import redis
 
-EVIDENCE = ("SUPPORTED_BY", "CONTRADICTED_BY")
-DEPENDENCY = ("DIAGNOSED_FROM", "DERIVED_FROM", "JUSTIFIED_BY", "APPLIES")
-ASSOCIATION = ("ABOUT", "HAS_FEATURE", "PART_OF", "EXPLAINS", "APPLIED_IN")
-IMPACT = DEPENDENCY + ("SUPPORTED_BY",)
+ASSOCIATION = ("ABOUT", "HAS_FEATURE", "RAN")
+EVIDENCE = ("SUPPORTED_BY", "CONTRADICTED_BY", "EXPLAINS")
+JUDGMENT = ("JUDGES", "BASED_ON", "SUPERSEDES")
+CONSOLIDATION = ("PROMOTED_FROM", "DERIVED_FROM", "JUSTIFIED_BY")
+PRESCRIPTION = ("APPLIES",)
+IMPACT = ("SUPPORTED_BY", "BASED_ON", "PROMOTED_FROM", "DERIVED_FROM", "JUSTIFIED_BY", "APPLIES")
 ORIGINS = ("deterministic", "llm")
+ENTITY_TYPES = ("ent", "feat")
 
 # allowed node types (id prefixes) at each end of a relation
 RELATIONS: dict[str, tuple[tuple, tuple]] = {
-    "SUPPORTED_BY": (("m3", "m2"), ("m1", "m2")),
-    "CONTRADICTED_BY": (("m3",), ("m1", "m2")),
-    "DIAGNOSED_FROM": (("m2",), ("m1", "m2", "m3", "m4", "g")),
-    "DERIVED_FROM": (("m4",), ("m2",)),
-    "JUSTIFIED_BY": (("m4",), ("m3",)),
-    "APPLIES": (("g",), ("m4", "m2")),
-    "ABOUT": (("m1", "m2", "m3", "m4"), ("ent", "feat")),
+    "ABOUT": (("obs", "clm", "jdg", "fact", "proc"), ENTITY_TYPES),
     "HAS_FEATURE": (("ent",), ("feat",)),
-    "PART_OF": (("m1", "m2"), ("m2",)),
-    "EXPLAINS": (("m3", "m2"), ("m1", "m2", "m3")),
-    "APPLIED_IN": (("g",), ("m2",)),
+    "RAN": (("att",), ("obs",)),
+    "SUPPORTED_BY": (("clm", "jdg", "fact"), ("obs",)),
+    "CONTRADICTED_BY": (("clm", "jdg"), ("obs",)),
+    "EXPLAINS": (("clm", "jdg"), ("obs", "clm")),
+    "JUDGES": (("jdg",), ("obs", "att", "clm", "fact", "proc", "gd")),
+    "BASED_ON": (("jdg",), ("obs", "att", "clm", "jdg")),
+    "SUPERSEDES": (("jdg",), ("jdg",)),
+    "PROMOTED_FROM": (("fact",), ("clm", "jdg", "obs")),
+    "DERIVED_FROM": (("proc",), ("fact",)),
+    "JUSTIFIED_BY": (("proc",), ("fact",)),
+    "APPLIES": (("gd",), ("jdg", "fact", "proc")),
 }
 
 _ADD = """
@@ -105,7 +116,7 @@ class GraphStore:
 
     # ------------------------------------------------------------------ entities
     def add_entity(self, node: str) -> None:
-        if node_type(node) not in ("ent", "feat"):
+        if node_type(node) not in ENTITY_TYPES:
             raise ValueError(f"not an entity node: {node}")
         self.r.sadd(self._k("entities"), node)
 

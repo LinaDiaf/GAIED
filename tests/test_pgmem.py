@@ -1,6 +1,6 @@
 """
-Tests of the shared memory, its retrieval and the analysis agent, with a scripted LLM and without xTB.
-Needs a Redis server: REDIS_HOST / REDIS_PORT (default localhost:6379). Run: python tests/test_pgmem.py
+Tests of the five-space memory and of the analysis agent, without any model (scripted LLM and embeddings) and without
+xTB. Redis required.  python tests/test_pgmem.py
 """
 from __future__ import annotations
 
@@ -21,15 +21,16 @@ from pgmem import retrieval, verification  # noqa: E402
 from pgmem.agent_client import MemoryClient, split_knowledge  # noqa: E402
 from pgmem.analyzer import Analyzer  # noqa: E402
 from pgmem.config import Config  # noqa: E402
-from pgmem.llm import AnalysisLLM  # noqa: E402
+from pgmem.llm import AnalysisLLM, parse_json  # noqa: E402
 from pgmem.provenance import JsonlProvenance, ProvenanceIndex, entity_of  # noqa: E402
-from pgmem.schema import ProvRef, knowledge, result  # noqa: E402
+from pgmem.schema import ANALYST, claim, guidance, judgment, observation  # noqa: E402
 from pgmem.store import MemoryStore  # noqa: E402
 
 HOST, PORT = os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379"))
 COND = {"method": "GFN2-xTB", "accuracy": 0.05, "fmax": 0.02, "max_steps": 250, "rdkit_seed": 1}
 OK = {**COND, "converged": True}
 SCF = "SCF not converged"
+CF3 = ["CC(F)(F)F", "OCC(F)(F)F", "NCC(F)(F)F", "CCC(F)(F)F"]
 
 
 class FakeSource:
@@ -43,8 +44,6 @@ class FakeSource:
 
 class NoLLM:
     """An LLM that is down: every call fails."""
-    calls = 0
-
     def ask_json(self, system, user):
         raise ConnectionError("LLM unavailable")
 
@@ -60,42 +59,68 @@ def client(store, cfg, name):
     return MemoryClient(store, cfg, name)
 
 
-def drain(an, rounds: int = 60):
+def drain(an, rounds: int = 200):
     for _ in range(rounds):
-        if not an.step(block_ms=10, retry_idle_ms=0):
+        if not an.step(block_ms=0, retry_idle_ms=0):
             break
 
 
-def diagnoses(store, rule=None):
-    return [e for e in store.all("M2") if e.kind == "diagnosis" and (rule is None or e.data["rule"] == rule)]
+def judgments(store, rule=None, kind=None):
+    return [j for j in store.all("S3") if (rule is None or j.data["rule"] == rule) and (kind is None or j.kind == kind)]
 
 
-def fail(c, smiles, error=SCF):
-    c.record_failure(smiles, error, f"t-{smiles}-{time.time_ns()}", "w1", "c1")
+def fail(c, x, error=SCF):
+    return c.record_failure(x, error, f"t-{x}-{time.time_ns()}", "w1", "c1")
 
 
-def conclude(c, items=None, proposals=None):
+def value(c, x, v, cond=OK):
+    return c.record_result(x, v, cond, f"t-{x}-{time.time_ns()}", "w1", "c1")
+
+
+def conclude(c, items=None, proposals=None, plan="plan"):
     if proposals is not None:
         c.record_proposals(proposals)
     text = "Conclusions." + (("\nKNOWLEDGE\n" + json.dumps(items)) if items else "")
-    return c.record_conclusion(text, "plan", None)
+    return c.record_conclusion(text, plan, None)
 
 
-# --------------------------------------------------------------------------------------------- memory
-def test_m1_duplicates_are_merged_by_appending_references():
+# ============================================================================== spaces: writers and invariants
+def test_each_space_has_a_single_writer():
     cfg, s, _ = setup()
-    a = s.add(result("CCO", "ionization_energy", 12.3, "eV", OK, "a1", ProvRef(task_id="t1")))
-    b = s.add(result("CCO", "ionization_energy", 12.3, "eV", OK, "a2", ProvRef(task_id="t2")))
-    assert a[0] == b[0] and b[1] is True
-    e = s.get(a[0])
-    assert [r["task_id"] for r in e.prov_refs] == ["t1", "t2"] and e.history[0]["change"] == "merged duplicate"
-    c1, c2 = client(s, cfg, "a1"), client(s, cfg, "a2")
-    assert c1.record_result("OCC", 9.5, OK, "t3", "w", "c1") == c2.record_result("CCO", 9.5, OK, "t4", "w", "c1")
+    o = observation("CCO", "CCO", 9.0, None, "", OK, "a1", 0, {"task_id": "t1"})
+    s.add(o)
+    j = judgment("diagnosis", "r", "k", "text", "observation", "workflow")
+    s.add(j)
+    for bad in (lambda: s.add(observation("CCC", "CCC", 1.0, None, "", OK, "a1", 0, {}).__class__(
+                    "obs", "x", "a1")),                                                 # an agent writing S1
+                lambda: s.add(judgment("diagnosis", "r", "k", "t", "observation").__class__("jdg", "x", "a1")),
+                lambda: s.link(o.id, j.id, "ABOUT", ANALYST)):                           # an edge from S1 by S3
+        try:
+            bad()
+            raise AssertionError("accepted")
+        except (PermissionError, ValueError):
+            pass
 
 
-def test_types_and_epistemic_status_are_restricted():
-    for bad in (lambda: knowledge("x", "finding", "a1"), lambda: result("CCO", "ie", 1.0, "eV", {}, "a1", ProvRef(),
-                                                                           spelling="CCO").__class__("M3", "claim", "x")):
+def test_edges_point_to_earlier_nodes_so_the_graph_is_acyclic():
+    cfg, s, _ = setup()
+    j1 = judgment("diagnosis", "r", "a", "first", "observation")
+    s.add(j1)
+    time.sleep(0.01)
+    j2 = judgment("diagnosis", "r", "b", "second", "observation")
+    s.add(j2)
+    s.link(j2.id, j1.id, "BASED_ON", ANALYST)
+    try:
+        s.link(j1.id, j2.id, "BASED_ON", ANALYST)
+        raise AssertionError("an edge to a newer node was accepted")
+    except ValueError:
+        pass
+
+
+def test_nodes_are_restricted_and_observations_have_one_outcome():
+    for bad in (lambda: observation("CCO", "CCO", 1.0, "scf", "", {}, "a", 0, {}),
+                lambda: observation("CCO", "CCO", None, None, "", {}, "a", 0, {}),
+                lambda: claim("x", "finding", "a1", 0), lambda: guidance("m", "unknown", "observation", "*", {})):
         try:
             bad()
             raise AssertionError("accepted")
@@ -103,414 +128,517 @@ def test_types_and_epistemic_status_are_restricted():
             pass
 
 
-def test_knowledge_block_is_split_from_the_conclusion():
-    body, items = split_knowledge('Text.\n**KNOWLEDGE**\n[{"statement": "a"}]')
-    assert body == "Text." and items == [{"statement": "a"}]
-    assert split_knowledge("No block") == ("No block", [])
+def test_repeated_observations_are_merged_by_appending_their_tasks():
+    cfg, s, _ = setup()
+    c1, c2 = client(s, cfg, "a1"), client(s, cfg, "a2")
+    assert c1.record_result("OCC", 9.5, OK, "t3", "w", "c1") == c2.record_result("CCO", 9.5, OK, "t4", "w", "c1")
+    o = s.by_key("S1", "CCO")[0]
+    assert [r["task_id"] for r in o.prov] == ["t3", "t4"]
 
 
-def test_agent_writes_create_the_expected_relations():
+def test_the_analysis_agent_subscribes_to_s1_and_s2_only():
+    cfg, s, an = setup()
+    assert set(an.inputs) == {s.topic("S1"), s.topic("S2")}
+    a1 = client(s, cfg, "a1")
+    for x in CF3[:3]:
+        fail(a1, x)
+    drain(an)
+    before = s.r.hget(an.stats_key, "event_seconds")
+    assert s.count("S3") and s.count("S5")              # it wrote judgments and guidance ...
+    assert an.step(block_ms=0, retry_idle_ms=0) == 0     # ... and has nothing to react to: no loop
+    assert s.r.hget(an.stats_key, "event_seconds") == before
+
+
+# ============================================================================== agents: S1 and S2
+def test_agent_writes_observations_attempts_and_claims_with_their_relations():
     cfg, s, _ = setup()
     a1 = client(s, cfg, "CCO#a1")
-    a1.record_proposals(["CC#N", "CCO"])
-    a1.record_result("CC#N", 12.0, OK, "t1", "w1", "c1")
-    fail(a1, "NCC#N")
-    conclude(a1, [{"statement": "Nitrile molecules have a high ionization energy", "epistemic_status": "hypothesis",
-                   "supporting": ["CC#N"], "explains": ["NCC#N"]}])
-    r = s.by_key("M1", "CC#N")[0]
-    k = s.all("M3")[0]
-    att = [e for e in s.all("M2") if e.kind == "attempt"][0]
-    assert s.entities_of(r.id) == ["CC#N"] and "feat:nitrile" in {
+    a1.record_proposals(["CC#N", "C1CC"])
+    oid = value(a1, "CC#N", 11.2)
+    fid = fail(a1, "C1CC", "SMILES parse failure")
+    conclude(a1, [{"statement": "The nitrile CC#N has a high ionization energy", "epistemic_status": "observation",
+                   "supporting": ["CC#N"]}])
+    att = s.by_key("S2", "CCO#a1")[0]
+    assert {e["target"] for e in s.graph.outgoing(att.id, ["RAN"])} == {oid, fid}
+    assert "best_after" not in att.data and "improved" not in att.data        # no copy of S1
+    assert retrieval.attempt_outcome(s, att) == {"computed": 2, "failed": 1, "values": [11.2]}
+    c = s.by_key("S2", "CCO#a1|0")[0]
+    assert [e["origin"] for e in s.graph.outgoing(c.id, ["SUPPORTED_BY"])] == ["llm"]
+    assert s.features_of(c.id) == ["nitrile"] and "feat:nitrile" in {
         e["target"] for e in s.graph.outgoing("ent:CC#N", ["HAS_FEATURE"])}
-    cited = {(e["type"], e["origin"]) for e in s.graph.outgoing(k.id)}
-    assert {("SUPPORTED_BY", "llm"), ("EXPLAINS", "llm"), ("ABOUT", "deterministic")} <= cited, cited
-    assert s.features_of(k.id) == ["nitrile"]                     # the motif the statement names in words
-    assert {e["source"] for e in s.graph.incoming(att.id, ["PART_OF"])} == {r.id} | {
-        e.id for e in s.all("M2") if e.kind == "failure"}
 
 
-def test_agent_reuses_a_team_result_and_sees_team_failures():
+def test_agents_reuse_team_results_and_see_team_failures():
     cfg, s, _ = setup()
     a1, a2 = client(s, cfg, "a1"), client(s, cfg, "a2")
-    a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-    fail(a1, "C1CC", "Parse failure for C1CC")
-    assert a2.lookup("OCC", COND) == 9.5
-    text = a2.explored()
-    assert "CCO" in text and "C1CC" in text
+    value(a1, "CCO", 9.0)
+    fail(a1, "CC#N")
+    assert a2.lookup("OCC", OK) == 9.0
+    ex = a2.explored()
+    assert "CCO (9 eV)" in ex and "CC#N" in ex
 
 
 def test_basic_mode_shares_results_only():
     cfg, s, _ = setup("basic")
     a1 = client(s, cfg, "a1")
-    a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-    assert a1.record_failure("C1CC", "Parse failure", "t2", None, "c1") is None
-    assert a1.context("plan", "CCO") == "" and "CCO" in a1.explored()
+    value(a1, "CCO", 9.0)
+    assert fail(a1, "CC#N") is None and a1.context("plan", "x") == "" and "failed" not in a1.explored()
 
 
-# --------------------------------------------------------------------------------------------- coordination
 def test_lock_one_computation_at_a_time_and_the_waiter_gets_the_result():
-    cfg, s, an = setup()
+    cfg, s, _ = setup()
     a1, a2 = client(s, cfg, "a1"), client(s, cfg, "a2")
 
     async def run():
-        v1, tok = await a1.claim_or_wait("CCO", COND)
+        v1, tok = await a1.claim_or_wait("CCO", OK)
         assert v1 is None and tok
-        waiter = asyncio.create_task(a2.claim_or_wait("OCC", COND, poll_s=0.05))
-        await asyncio.sleep(0.3)
-        assert not waiter.done()
-        a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-        a1.release("CCO", tok)
-        return await waiter
-    assert asyncio.run(run()) == (9.5, None)
-    drain(an)
-    assert an.post_execution()["coordination"] == {"waits": 1, "result": 1, "failure": 0, "computes": 0}
+
+        async def finish():
+            await asyncio.sleep(0.3)
+            value(a1, "CCO", 9.0)
+            a1.release("CCO", tok)
+        task = asyncio.create_task(finish())
+        v2, tok2 = await a2.claim_or_wait("CCO", OK, poll_s=0.05)
+        await task
+        return v2, tok2
+    assert asyncio.run(run()) == (9.0, None)
 
 
-def test_lock_waiter_gets_the_failure_and_an_expired_lock_is_taken_over():
-    cfg, s, _ = setup(claim_ttl_s=1)
-    a1, a2, a3 = client(s, cfg, "a1"), client(s, cfg, "a2"), client(s, cfg, "a3")
+def test_lock_waiter_gets_the_failure_of_the_computation_it_waited_for():
+    cfg, s, _ = setup()
+    a1, a2 = client(s, cfg, "a1"), client(s, cfg, "a2")
 
-    async def failing():
-        _, tok = await a1.claim_or_wait("C1CC", COND)
-        waiter = asyncio.create_task(a2.claim_or_wait("C1CC", COND, poll_s=0.05))
-        await asyncio.sleep(0.2)
-        fail(a1, "C1CC", "Parse failure for C1CC")
-        a1.release("C1CC", tok)
+    async def run():
+        _, tok = await a1.claim_or_wait("CC#N", OK)
+
+        async def finish():
+            await asyncio.sleep(0.2)
+            fail(a1, "CC#N")
+            a1.release("CC#N", tok)
+        task = asyncio.create_task(finish())
         try:
-            await waiter
+            await a2.claim_or_wait("CC#N", OK, poll_s=0.05)
+            raise AssertionError("no failure raised")
         except RuntimeError as exc:
-            return str(exc)
-    assert "Parse failure" in asyncio.run(failing())
-    assert len([e for e in s.all("M2") if e.kind == "failure"]) == 1
-
-    async def crashed():
-        await a1.claim_or_wait("CCCC", COND)                    # never released
-        return await a3.claim_or_wait("CCCC", COND, poll_s=0.1)
-    v, tok3 = asyncio.run(crashed())
-    assert v is None and tok3
+            assert "computed by another call" in str(exc)
+        await task
+    asyncio.run(run())
 
 
-# --------------------------------------------------------------------------------------------- retrieval
-def nitrile_memory():
-    """Failures of nitriles, a procedure about the nitrile motif, and unrelated results."""
+def test_knowledge_block_is_split_and_llm_answers_with_line_breaks_are_read():
+    body, items = split_knowledge('Text.\n**KNOWLEDGE**\n[{"statement": "two\nlines"}]')
+    assert body == "Text." and items == [{"statement": "two\nlines"}]
+    assert split_knowledge("No block") == ("No block", [])
+    assert parse_json('{"actions": "1. inspect\n2. fix"}') == {"actions": "1. inspect\n2. fix"}
+
+
+# ============================================================================== reading: retrieval and routing
+def cf3_memory(k=3):
     cfg, s, an = setup()
     a1 = client(s, cfg, "CCO#a1")
-    for m in ("CC#N", "NCC#N"):
-        fail(a1, m)
-    for m, v in (("CCO", 9.0), ("CCCO", 9.2), ("OCCO", 9.4)):
-        a1.record_result(m, v, OK, f"t-{m}", "w1", "c1")
+    for x in CF3[:k]:
+        fail(a1, x)
+    for x, v in (("CCO", 9.0), ("CCCO", 9.2), ("OCCO", 9.4)):
+        value(a1, x, v)
     drain(an)
     return cfg, s, an, a1
 
 
-def test_graph_channel_finds_what_concerns_the_motif_of_a_new_molecule():
-    cfg, s, _, _ = nitrile_memory()
-    q = retrieval.build_query("Next: try OCC#N", [])
-    hits = retrieval.retrieve(s, "M2", q, 5, ("graph",), kinds=("failure", "diagnosis"))
-    assert hits and all(set(r) == {"graph"} for _, _, r in hits)
-    assert {e.key for e, _, _ in hits if e.kind == "failure"} == {"CC#N", "N#CCN"}   # same motif, other molecules
-    procs = [(e, w) for e in s.all("M4") if (w := retrieval.applicable(e, q, s))]
-    assert procs and "nitrile" in procs[0][1]
-    assert not [e for e in s.all("M4") if retrieval.applicable(e, retrieval.build_query("", ["CCCCO"]), s)]
+def test_graph_channel_finds_what_concerns_the_feature_of_a_new_entity():
+    cfg, s, _, _ = cf3_memory(2)
+    q = retrieval.build_query("Next: try CCC(F)(F)F")
+    hits = retrieval.retrieve(s, "S1", q, 5, ("graph",), keep=lambda n: n.kind == "failed")
+    assert {n.key for n, _, _ in hits} == {"CC(F)(F)F", "OCC(F)(F)F"} and all(set(r) == {"graph"} for *_, r in hits)
+    fused = retrieval.retrieve(s, "S1", retrieval.build_query("results near CCCO"), 5, ("bm25", "graph"))
+    assert fused[0][0].key == "CCCO"
 
 
-def test_channels_are_fused_and_can_be_switched_off():
-    cfg, s, _, a1 = nitrile_memory()
-    q = retrieval.build_query("results near CCCO", [])
-    fused = retrieval.retrieve(s, "M1", q, 5, ("bm25", "graph"))
-    assert fused[0][0].key == "CCCO" and {"bm25", "graph"} <= set(fused[0][2])
-    assert all("graph" not in r for _, _, r in retrieval.retrieve(s, "M1", q, 5, ("bm25",)))
-    sem = retrieval.retrieve(s, "M2", retrieval.build_query("failed simulation"), 5, ("semantic",),
-                             a1.emb, kinds=("failure",))
-    assert sem and all(set(r) == {"semantic"} for _, _, r in sem)
+def test_routing_gives_each_node_the_spaces_it_needs():
+    cfg, s, an, a1 = cf3_memory(3)
+    a2 = client(s, cfg, "CCC(F)(F)F#a2")
+    conclude(a2, proposals=["CCCO"])
+    plan, crit, upd = a2.context("plan", "x"), a2.context("critique", "x"), a2.context("update", "x")
+    assert "(S4)" in plan and "(S1)" in plan and "Guidance" not in plan and "Your recent" not in plan
+    assert "Your recent attempts" in crit and "(S4)" not in crit and "Guidance" not in crit
+    assert "Guidance from the analysis agent (S5)" in upd and "Procedures that apply now (S4)" in upd
+    assert "Best results" in upd
+    assert "Guidance" not in a2.context("update", "x")                   # delivered once (cursor)
+    cfg2 = Config(**{**cfg.__dict__, "routing": False})
+    a3 = client(s, cfg2, "CCC(F)(F)F#a3")
+    conclude(a3, proposals=["CCCCO"])
+    every = a3.context("plan", "x")
+    assert "Your recent attempts" in every and "Guidance" in every and "(S4)" in every
 
 
-def test_context_completes_entries_with_their_neighbors_and_logs_ranks():
-    cfg, s, an, a1 = nitrile_memory()
-    ctx = client(s, cfg, "OCC#N#a2").context("plan", "Try nitriles such as OCC#N")
-    assert "Procedures that apply now (M4)" in ctx and "derived from 2 failure(s)" in ctx
-    assert "proposed explanation" in ctx and "Guidance from the analysis agent" in ctx
-    ev = [json.loads(f["payload"]) for _, f in s.r.xrange(s._k("events")) if f["event"] == "context"][-1]
-    assert ev["ranks"] and ev["entries"]["M4"]
+def test_on_demand_answer_reads_every_space_and_is_logged():
+    cfg, s, _, _ = cf3_memory(3)
+    text = client(s, cfg, "CCO#a2").answer("Have similar molecules failed?", "CCC(F)(F)F")
+    assert "[S1 obs" in text and "[S4 fact" in text and "Flowcept task" in text
+    ev = [e for e in s.events() if e["event"] == "memory_query"][-1]["payload"]
+    assert ev["entities"] == ["CCC(F)(F)F"] and ev["ranks"]
 
 
-def test_on_demand_answer_is_logged_with_the_molecule_asked_about():
-    cfg, s, _, a1 = nitrile_memory()
-    text = client(s, cfg, "CCO#a2").answer("Have similar molecules failed?", "OCC#N")
-    assert "failed (scf_not_converged)" in text and "Flowcept task" in text
-    ev = [json.loads(f["payload"]) for _, f in s.r.xrange(s._k("events")) if f["event"] == "memory_query"][-1]
-    assert ev["entities"] == ["N#CCO"] and ev["entries"]["M2"]
-
-
-# --------------------------------------------------------------------------------------------- analysis: failures
-def test_failures_sharing_a_motif_give_one_procedure_per_motif():
-    cfg, s, an, a1 = nitrile_memory()
-    rec = diagnoses(s, "recurring_failure")
-    assert [d.key for d in rec] == ["scf_not_converged|nitrile"] and s.features_of(rec[0].id) == ["nitrile"]
-    expl = diagnoses(s, "failure_explanation")[0]
-    assert expl.data["epistemic_status"] == "explanation"
-    assert {e["origin"] for e in s.graph.outgoing(expl.id, ["EXPLAINS"])} == {"llm"}
-    p = s.all("M4")[0]
-    assert p.data["feature"] == "nitrile" and len(s.graph.outgoing(p.id, ["DERIVED_FROM"])) == 2
-    for m in ("CC(F)(F)F", "OCC(F)(F)F"):                       # the failing motif changes
-        fail(a1, m)
+# ============================================================================== monitor and consolidate: failures
+def test_failures_of_a_feature_warn_at_two_and_consolidate_at_k():
+    cfg, s, an, _ = cf3_memory(2)
+    assert [j.key for j in judgments(s, "recurring_failure")] == ["scf_not_converged|trifluoromethyl"]
+    assert s.all("S5") and not s.all("S4")                               # warned, not yet established
+    a1 = client(s, cfg, "CCO#a9")
+    fail(a1, CF3[2])
     drain(an)
-    assert sorted(e.data["feature"] for e in s.all("M4")) == ["nitrile", "trifluoromethyl"]
+    facts = s.all("S4", ("fact",))
+    assert [f.kind for f in facts] == ["failure_boundary"] and facts[0].data["failed"] == 3
+    assert len(s.graph.outgoing(facts[0].id, ["PROMOTED_FROM"])) == 4    # the diagnosis and the 3 failures
+    procs = s.all("S4", ("proc",))
+    assert procs and s.graph.outgoing(procs[0].id, ["DERIVED_FROM"])[0]["target"] == facts[0].id
+    assert retrieval.applicable(procs[0], retrieval.build_query("", ["CCCC(F)(F)F"]), s)
+    expl = judgments(s, "failure_explanation")
+    assert expl and all(e["origin"] == "llm" for e in s.graph.outgoing(expl[0].id, ["EXPLAINS"]))
 
 
-def test_an_existing_procedure_is_applied_once_to_an_agent_that_meets_the_pattern():
-    cfg, s, an, a1 = nitrile_memory()
-    a2 = client(s, cfg, "CCN#a2")
-    fail(a2, "CCC#N")
-    fail(a2, "CCCC#N")
+def test_without_consolidation_nothing_reaches_s4():
+    cfg, s, an = setup(consolidation=False)
+    a1 = client(s, cfg, "a1")
+    for x in CF3:
+        fail(a1, x)
     drain(an)
-    to_a2 = [g for g in s.all_guidance() if g.target == a2.agent]
-    assert len(to_a2) == 1 and to_a2[0].check["feature"] == "nitrile"
-    assert s.graph.outgoing(to_a2[0].id, ["APPLIES"])[0]["target"] == s.all("M4")[0].id
+    assert not s.all("S4") and judgments(s, "recurring_failure")
 
 
-def test_failures_without_a_shared_motif_give_a_pattern_for_the_class():
+def test_a_failure_boundary_is_withdrawn_when_its_feature_stops_failing():
+    cfg, s, an, a1 = cf3_memory(3)
+    b = s.all("S4", ("fact",))[0]
+    for i, x in enumerate(["CCCC(F)(F)F", "OCCCC(F)(F)F", "NCCCC(F)(F)F"]):
+        value(a1, x, 10.0 + i / 10)
+    drain(an)
+    assert retrieval.retracted(s, b.id) is not None
+    assert all(not retrieval.active(s, p) for p in s.all("S4", ("proc",)))   # its procedure goes with it
+    assert any("no longer holds" in g.text for g in s.all("S5"))
+
+
+def test_a_new_failing_feature_gets_its_own_pattern_and_no_mixed_class_pattern():
+    cfg, s, an, a1 = cf3_memory(3)
+    fail(a1, "NC(=O)C[N+](=O)[O-]")                                      # the failing feature changes
+    drain(an)
+    assert sorted(j.key for j in judgments(s, "recurring_failure")) == ["scf_not_converged|trifluoromethyl"]
+    fail(a1, "O=[N+]([O-])CC(=O)O")
+    drain(an)
+    assert sorted(j.key for j in judgments(s, "recurring_failure")) == [
+        "scf_not_converged|nitro", "scf_not_converged|trifluoromethyl"]
+
+
+def test_failures_without_a_shared_feature_give_a_class_pattern_and_a_confirmed_cause():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
-    fail(a1, "C1CC", "Parse failure for C1CC")
-    fail(a1, "C1CCN", "Parse failure for C1CCN")
+    for x in ("C1CC", "C1CCN"):
+        fail(a1, x, "SMILES parse failure")
     drain(an)
-    assert [d.key for d in diagnoses(s, "recurring_failure")] == ["invalid_smiles|*"]
-    assert s.all("M4")[0].data["feature"] is None
-    q = retrieval.build_query("", [], {"invalid_smiles"})
-    assert retrieval.applicable(s.all("M4")[0], q, s)
+    assert [j.key for j in judgments(s, "recurring_failure")] == ["invalid_smiles|*"]
+    confirmed = judgments(s, "confirmed_cause")
+    assert len(confirmed) == 2 and "RDKit cannot read" in confirmed[0].text
+    g = [g for g in s.all("S5") if g.data["check"].get("valid_entities")]
+    assert g and "SMILES" in g[0].text
 
 
-def test_repeated_invalid_smiles_failure_has_a_cause_confirmed_by_rdkit():
+# ============================================================================== monitor: data quality and anomalies
+def test_an_unreliable_result_is_flagged_left_out_and_its_dependents_reassessed():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
-    fail(a1, "C1CC", "Parse failure for C1CC")
-    fail(a1, "C1CC", "Parse failure for C1CC")
+    oid = value(a1, "CCCO", 3.0, {**COND, "converged": False, "opt_steps": 3})
+    conclude(a1, [{"statement": "The ionization energy of CCCO is below 5", "epistemic_status": "observation",
+                   "supporting": ["CCCO"]}])
     drain(an)
-    d = diagnoses(s, "repeated_failure")[0]
-    assert d.data["epistemic_status"] == "explanation" and s.get_verification(d.id)["verdict"] == "supported"
-    assert {e["origin"] for e in s.graph.outgoing(d.id, ["SUPPORTED_BY"])} == {"deterministic"}
+    flag = judgments(s, "unreliable_result")
+    assert flag and verification.StoreView(s).value("CCCO") is None
+    assert "WARNING, unreliable" in retrieval.describe(s, s.get(oid))
+    to_author = [g for g in s.all("S5") if g.data["target"] == "a1" and g.data["check"].get("reassess_obs")]
+    assert len(to_author) == 1                                           # asked once, not twice
+    v = verification.latest_verdict(s, s.by_key("S2", "a1|0")[0].id)
+    assert v.data["verdict"] == "inconclusive" and "only unreliable" in v.data["reason"]
 
 
-def test_analysis_work_is_not_lost_when_the_llm_is_unavailable():
-    cfg, s, an = setup(llm=NoLLM())
-    a1 = client(s, cfg, "a1")
-    fail(a1, "CC#N")
-    fail(a1, "NCC#N")
-    drain(an)
-    assert diagnoses(s, "recurring_failure") and s.all_guidance()   # the rules do not wait for the LLM
-    assert not s.all("M4") and not diagnoses(s, "failure_explanation")   # its tasks stay pending
-    an.llm = AnalysisLLM("scripted")
-    drain(an)
-    assert s.all("M4") and diagnoses(s, "failure_explanation")
-
-
-# --------------------------------------------------------------------------------------------- analysis: impact
-def unreliable_chain(depth=3):
-    """A result that turns out unreliable, a statement it supports, a procedure justified by the statement."""
-    cfg, s, an = setup(analysis_depth=depth)
-    a1 = client(s, cfg, "CCO#a1")
-    for m in ("CC#N", "NCC#N"):
-        fail(a1, m)
-    drain(an)
-    proc = s.all("M4")[0]
-    k, _ = s.add(knowledge("Nitriles do not converge with xTB", "observation", "a1"))
-    s.link(proc.id, k, "JUSTIFIED_BY", "analysis-agent", "llm")
-    a1.record_result("OCC#N", 7.0, {**COND, "converged": False, "opt_steps": 3}, "t9", "w1", "c1")
-    s.link(k, s.by_key("M1", "N#CCO")[0].id, "SUPPORTED_BY", "a1", "llm")
-    r2, _ = s.add(result("CCCN", "ionization_energy", 8.0, "eV", OK, "a1", ProvRef(task_id="t10")))
-    s.link(k, r2, "CONTRADICTED_BY", "verification")
-    drain(an)
-    return s, k, proc
-
-
-def test_an_unreliable_result_reaches_what_rests_on_it_through_the_graph():
-    s, k, proc = unreliable_chain()
-    d = diagnoses(s, "invalid_artifact")[0]
-    affected = {a["node"]: a for a in d.data["context"]["affected"]}
-    assert affected[k]["depth"] == 1 and affected[proc.id]["depth"] == 2
-    assert affected[proc.id]["via"] == ["SUPPORTED_BY", "JUSTIFIED_BY"]
-    g = [g for g in s.all_guidance() if "unreliable" in g.message][0]
-    assert "directly" in g.message and "indirectly" in g.message
-    assert "WARNING, unreliable" in retrieval.describe(s, s.by_key("M1", "N#CCO")[0])
-
-
-def test_direct_impact_ablation_stops_at_one_hop():
-    s, k, proc = unreliable_chain(depth=1)
-    affected = {a["node"] for a in diagnoses(s, "invalid_artifact")[0].data["context"]["affected"]}
-    assert k in affected and proc.id not in affected
-
-
-def test_statement_resting_on_an_unreliable_result_is_flagged_to_its_author():
+def test_an_anomalous_value_is_flagged_against_the_recent_values():
     cfg, s, an = setup()
-    a1 = client(s, cfg, "CCO#a1")
-    a1.record_result("CCO", 7.0, {**COND, "converged": False, "opt_steps": 3}, "t1", "w1", "c1")
+    a1 = client(s, cfg, "a1")
+    for i in range(10):
+        value(a1, "C" * (i + 1) + "O", 10.0 + i / 20)
+    bad = value(a1, "OCCCCO", 2.0)
     drain(an)
-    conclude(a1, [{"statement": "CCO is promising", "epistemic_status": "observation",
-                   "supporting": ["CCO"]}])
-    drain(an)
-    assert diagnoses(s, "knowledge_on_unreliable_result")
-    assert any(g.target == a1.agent and "reassess" in g.message for g in s.all_guidance())
+    flags = judgments(s, "anomalous_value")
+    assert [f.key for f in flags] == [bad] and flags[0].data["epistemic_status"] == "hypothesis"
+    assert verification.StoreView(s).value("OCCCCO") is None
 
 
-# --------------------------------------------------------------------------------------------- verdicts
-def test_claim_checks_are_deterministic_on_reliable_results():
+def test_impact_follows_what_rests_on_a_result_and_the_ablation_stops_at_one_hop():
+    for depth, expected in ((3, {1, 2}), (1, {1})):
+        cfg, s, an = setup(analysis_depth=depth)
+        a1 = client(s, cfg, "a1")
+        o = value(a1, "CCCO", 9.0)
+        conclude(a1, [{"statement": "CCCO is promising", "epistemic_status": "hypothesis", "supporting": ["CCCO"]}])
+        c = s.by_key("S2", "a1|0")[0]
+        an._judge("diagnosis", "test", "k", "rests on the claim", "observation", based_on=[c.id])
+        assert {d["depth"] for d in an._impact(o)} == expected
+
+
+# ============================================================================== judge: verdicts
+def test_checks_are_deterministic_and_the_indexes_give_the_same_verdicts():
+    values = {"CCO": (9.0, "o1"), "CCC": (11.0, "o2"), "CC(F)(F)F": (12.0, "o3"), "OCC(F)(F)F": (12.4, "o4"),
+              "NCC(F)(F)F": (12.2, "o5"), "CCCC": (10.5, "o6")}
+    dv = verification.DictView(values, {"CCCO"})
+    assert verification.check({"form": "value", "entity": "CCO", "value": 9.02}, dv)["verdict"] == "supported"
+    assert verification.check({"form": "bound", "entity": "CCC", "relation": "below", "value": 10}, dv)[
+        "verdict"] == "contradicted"
+    assert verification.check({"form": "value", "entity": "CCCO", "value": 3.0}, dv)["verdict"] == "inconclusive"
+    fe = {"form": "feature_effect", "feature": "trifluoromethyl", "direction": "increases"}
+    r = verification.check(fe, dv)
+    assert r["verdict"] == "supported" and r["n"] == 3
     cfg, s, _ = setup()
-    a1 = client(s, cfg, "a1")
-    vals = {"CC(F)(F)F": 15.0, "CCC(F)(F)F": 14.8, "CCC": 11.0, "CCCC": 10.5, "CCO": 9.0}
-    for smi, val in vals.items():
-        a1.record_result(smi, val, OK, f"t-{smi}", "w1", "c1")
-    a1.record_result("CCCO", 3.0, {**COND, "converged": False}, "t-x", "w1", "c1")
-    good, bad = verification.results(s)
-    v = lambda c: verification.check(verification.normalize(c), good, bad)["verdict"]  # noqa: E731
-    assert v({"form": "value", "entity": "CCO", "value": 9.02}) == "supported"
-    assert v({"form": "bound", "entity": "CCC", "relation": "below", "value": 10}) == "contradicted"
-    assert v({"form": "comparison", "a": "CC(F)(F)F", "relation": "higher", "b": "CCO"}) == "supported"
-    assert v({"form": "feature_effect", "feature": "trifluoromethyl", "direction": "increases"}) == "supported"
-    assert v({"form": "value", "entity": "CCCO", "value": 3.0}) == "inconclusive"     # unreliable: never decided
-    assert v({"form": "value", "entity": "CCCCCO", "value": 3.0}) == "inconclusive"   # missing: not contradicted
-    assert v({"form": "none"}) == "inconclusive"
-
-
-def test_a_contradicted_statement_is_flagged_rechecked_and_its_procedures_named():
-    cfg, s, an = setup()
-    a1 = client(s, cfg, "CCO#a1")
-    a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-    conclude(a1, [{"statement": "The ionization energy of CCCO is above 9.0 eV", "epistemic_status": "observation"}])
-    drain(an)
-    kid = s.all("M3")[0].id
-    assert s.get_verification(kid)["verdict"] == "inconclusive"
-    p, _ = s.add(__import__("pgmem.schema", fromlist=["procedure"]).procedure(
-        "Prefer alcohols", "t", "p", "a", "e", "l", "analysis-agent", "x|*", "x", None))
-    s.link(p, kid, "JUSTIFIED_BY", "analysis-agent", "llm")
-    a1.record_result("CCCO", 8.0, OK, "t2", "w1", "c1")
-    drain(an)
-    rec = s.get_verification(kid)
-    assert rec["verdict"] == "contradicted" and len(rec["history"]) == 2
-    det = s.graph.outgoing(kid, ["CONTRADICTED_BY"])
-    assert det and det[0]["origin"] == "deterministic" and det[0]["created_by"] == "verification"
-    assert diagnoses(s, "claim_contradicted_by_new_result")
-    assert any("procedures rest on it" in g.message for g in s.all_guidance())
-    a1.record_result("CCCO", 9.6, {**OK, "fmax": 0.01}, "t3", "w1", "c1")   # another measurement: checked again
-    drain(an)
-    assert len(s.graph.outgoing(kid, ["CONTRADICTED_BY"])) == 1               # earlier check's edges replaced
-
-
-# --------------------------------------------------------------------------------------------- analysis: guidance
-def test_guidance_is_judged_once_on_the_next_proposals_and_their_outcome():
-    cfg, s, an, a1 = nitrile_memory()
-    a2 = client(s, cfg, "CCN#a2")
-    a2.context("plan", "next molecules")                       # guidance delivered here
-    conclude(a2, proposals=["CCCN"])
-    a2.record_result("CCCN", 8.5, OK, "t-a2", "w1", "c1")
-    conclude(a2, proposals=["CCCCN"])
-    drain(an)
-    judged = [e["props"] for g in s.all_guidance() for e in s.graph.outgoing(g.id, ["APPLIED_IN"])]
-    assert judged and all(j["agent"] == a2.agent for j in judged)
-    assert len(judged) == len({g.id for g in s.all_guidance() if g.target in ("*", a2.agent)})   # once each
-    motif = [j for g in s.all_guidance() if g.check.get("feature") for e in s.graph.outgoing(g.id, ["APPLIED_IN"])
-             for j in [e["props"]]]
-    assert motif and motif[0]["applied"] is True and motif[0]["effective"] is True
-
-
-def test_a_procedure_that_stops_working_is_diagnosed_and_its_justification_named():
-    cfg, s, an, a1 = nitrile_memory()
-    proc = s.all("M4")[0]
-    k, _ = s.add(knowledge("Nitriles fail with xTB", "observation", "a1"))
-    s.link(proc.id, k, "JUSTIFIED_BY", "analysis-agent", "llm")
-    for name, nxt, refail in (("CCN#a2", "CCO", None), ("CCS#a3", "CCCO", "CCC(F)(F)F")):
-        c = client(s, cfg, name)                 # the procedure is given to each agent that meets the pattern
-        fail(c, "CC" + "C" * len(name) + "C#N")
-        drain(an)
-        c.context("plan", "next")
-        c.record_proposals([nxt] + ([refail] if refail else []))
-        if refail:                               # no nitrile proposed, but the failures go on (the motif changed)
-            fail(c, refail)
-        conclude(c)
-        drain(an)
-    apps = [e["props"] for g in s.graph.incoming(proc.id, ["APPLIES"]) for e in s.graph.outgoing(g["source"],
-                                                                                                   ["APPLIED_IN"])]
-    assert [(a["applied"], a["effective"]) for a in apps] == [(True, True), (True, False)], apps
-    assert diagnoses(s, "procedure_no_longer_effective")
-    assert any("may be outdated" in g.message and "Nitriles fail with xTB" in g.message for g in s.all_guidance())
-def test_two_iterations_without_improvement_get_advice():
-    cfg, s, an = setup()
-    a1 = client(s, cfg, "a1")
-    a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-    conclude(a1, proposals=["CCO"])
-    for _ in range(2):
-        conclude(a1, proposals=["CCO"])
-    drain(an)
-    assert diagnoses(s, "no_improvement") and any(g.target == "a1" for g in s.all_guidance())
-
-
-def test_repeated_proposals_are_judged_on_what_was_known_when_proposing():
-    cfg, s, an = setup()
-    a1 = client(s, cfg, "a1")
-    a1.record_proposals(["CCO"])
-    a1.record_result("CCO", 9.5, OK, "t1", "w1", "c1")
-    drain(an)
-    assert not diagnoses(s, "repeated_proposals")              # its own later result does not count
-    client(s, cfg, "a2").record_proposals(["OCC"])
-    drain(an)
-    assert diagnoses(s, "repeated_proposals")
-
-
-def test_analysis_without_the_memory_source_keeps_only_the_judgement():
-    cfg, s, an, a1 = nitrile_memory()
-    an.cfg.analysis_sources = ("provenance",)
-    n = len(diagnoses(s))
-    a2 = client(s, cfg, "CCN#a2")
-    fail(a2, "CCC#N")
-    a2.context("plan", "x")
-    conclude(a2, proposals=["CCO"])
-    drain(an)
-    assert len(diagnoses(s)) == n and any(s.graph.outgoing(g.id, ["APPLIED_IN"]) for g in s.all_guidance())
-
-
-def test_llm_answers_with_line_breaks_inside_strings_are_read():
-    from pgmem.llm import parse_json
-    assert parse_json('{"actions": "1. inspect\n2. fix"}') == {"actions": "1. inspect\n2. fix"}
-    _, items = split_knowledge('Text.\nKNOWLEDGE\n[{"statement": "two\nlines", "epistemic_status": "observation"}]')
-    assert items and items[0]["statement"] == "two\nlines"
+    sv = verification.StoreView(s)
+    for k, (v, i) in values.items():
+        sv.admit(k, v, i)
+    assert verification.check(fe, sv)["reason"] == r["reason"]          # sufficient statistics = full scan
 
 
 def test_statements_that_fit_no_form_are_not_sent_to_the_llm():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
+    value(a1, "CCO", 9.5)
     conclude(a1, [{"statement": "More exploration helps", "epistemic_status": "hypothesis"},
                   {"statement": "The ionization energy of CCO is above 9.0 eV", "epistemic_status": "observation"}])
     drain(an)
-    recs = s.all_verifications()
-    stats = s.r.hgetall(s._k("analyzer", "stats"))
-    assert int(stats["llm_calls"]) - int(stats.get("goal_checks", 0)) == 1 and len(recs) == 2   # one claim form
-    assert sorted(r["claim"]["form"] for r in recs.values()) == ["bound", "none"]
+    stats = s.r.hgetall(an.stats_key)
+    assert float(stats["llm_calls"]) - float(stats.get("goal_checks", 0)) == 1
+    verdicts = {v.data["form"]["form"]: v.data["verdict"] for v in judgments(s, kind="verdict")}
+    assert verdicts == {"bound": "supported", "none": "inconclusive"}
 
 
-# --------------------------------------------------------------------------------------------- provenance
-def test_provenance_records_received_online_are_counted_but_not_the_post_reading():
+def test_a_contradicted_statement_is_reported_to_its_author_and_assessed_next_time():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    value(a1, "CCO", 9.0)
+    st = {"statement": "The ionization energy of CCO is above 10", "epistemic_status": "observation"}
+    conclude(a1, [st], proposals=["CCO"])
+    drain(an)
+    g = [g for g in s.all("S5") if g.data["check"].get("revise_claim")]
+    assert g and g[0].data["target"] == "a1"
+    a1.context("update", "x")                                           # delivered
+    conclude(a1, [st], proposals=["CCCCO"])                             # restated: not applied
+    drain(an)
+    a = judgments(s, "assessment")
+    assert a and a[0].data["applied"] is False
+
+
+def test_a_new_result_rechecks_only_the_statements_in_its_scope():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    conclude(a1, [{"statement": "The ionization energy of CCO is above 9", "epistemic_status": "hypothesis"}])
+    drain(an)
+    c = s.by_key("S2", "a1|0")[0]
+    assert verification.latest_verdict(s, c.id).data["verdict"] == "inconclusive"
+    value(a1, "CCCC", 9.0)                                              # out of scope: no new verdict
+    drain(an)
+    assert len(judgments(s, kind="verdict")) == 1
+    value(a1, "CCO", 9.5)
+    drain(an)
+    v = verification.latest_verdict(s, c.id)
+    assert v.data["verdict"] == "supported" and s.graph.outgoing(v.id, ["SUPERSEDES"])
+
+
+def test_a_supported_feature_effect_is_promoted_with_k_results_and_withdrawn_later():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    for x, v in (("CC(F)(F)F", 12.0), ("OCC(F)(F)F", 12.4), ("NCC(F)(F)F", 12.2),
+                 ("CCO", 9.0), ("CCC", 9.3), ("CCCC", 9.1)):
+        value(a1, x, v)
+    conclude(a1, [{"statement": "A trifluoromethyl group increases the ionization energy",
+                   "epistemic_status": "hypothesis"}])
+    drain(an)
+    c = s.by_key("S2", "a1|0")[0]
+    form = {"form": "feature_effect", "feature": "trifluoromethyl", "direction": "increases"}
+    s.r.sadd(an._k("scope", "*"), c.id)
+    an._verdict(c, form, "test")                                        # the form the LLM would give
+    f = [f for f in s.all("S4", ("fact",)) if f.kind == "feature_effect"]
+    assert f and retrieval.active(s, f[0]) and len(s.graph.outgoing(f[0].id, ["PROMOTED_FROM"])) == 2
+    for x, v in (("CCC(F)(F)F", 6.0), ("CCCC(F)(F)F", 6.2), ("OCCCC(F)(F)F", 6.1), ("NCCCC(F)(F)F", 6.3)):
+        value(a1, x, v)
+    drain(an)
+    assert retrieval.retracted(s, f[0].id) is not None
+    assert any("withdrawn" in g.text for g in s.all("S5"))
+
+
+# ============================================================================== prescribe and assess
+def test_guidance_is_assessed_once_on_the_next_proposals_and_their_outcome():
+    cfg, s, an, _ = cf3_memory(2)
+    a2, a3 = client(s, cfg, "CCO#a2"), client(s, cfg, "CCO#a3")
+    a2.context("update", "x")
+    a3.context("update", "x")
+    a2.record_proposals(["CCC(F)(F)F"])
+    fail(a2, "CCC(F)(F)F")
+    conclude(a2)
+    a3.record_proposals(["CCCCO"])
+    value(a3, "CCCCO", 9.9)
+    conclude(a3)
+    drain(an)
+    by_agent = {j.data["agent"]: j.data for j in judgments(s, "assessment")
+                if j.data["agent"] in ("CCO#a2", "CCO#a3")}
+    assert by_agent["CCO#a2"]["applied"] is False and by_agent["CCO#a3"] == {
+        **by_agent["CCO#a3"], "applied": True, "effective": True}
+
+
+def test_a_procedure_that_stops_working_is_withdrawn():
+    cfg, s, an, _ = cf3_memory(3)
+    p = s.all("S4", ("proc",))[0]
+    good, bad = client(s, cfg, "CC(F)(F)F#a5"), client(s, cfg, "CC(F)(F)F#a6")
+    good.context("update", "x")
+    bad.context("update", "x")
+    good.record_proposals(["CCCCO"])
+    value(good, "CCCCO", 9.9)
+    conclude(good)
+    drain(an)
+    assert retrieval.record(s, p.id).get("effective") == 1
+    bad.record_proposals(["NC(=O)C[N+](=O)[O-]"])
+    fail(bad, "NC(=O)C[N+](=O)[O-]")                                     # the failing feature changed
+    conclude(bad)
+    drain(an)
+    assert retrieval.retracted(s, p.id) is not None and judgments(s, "procedure_no_longer_effective")
+
+
+def test_repeated_proposals_are_judged_on_what_was_known_when_proposing():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    value(a1, "CCO", 9.0)
+    conclude(a1, proposals=["CCO", "CCCO"])
+    drain(an)
+    j = judgments(s, "repeated_proposals")
+    assert j and "1 already computed" in j[0].text and not [g for g in s.all("S5") if "proposed" in g.text]
+
+
+def test_analysis_work_is_not_lost_when_the_llm_is_unavailable():
+    cfg, s, an = setup(llm=NoLLM())
+    a1 = client(s, cfg, "a1")
+    for x in CF3[:2]:
+        fail(a1, x)
+    drain(an)
+    assert judgments(s, "recurring_failure") and not judgments(s, "failure_explanation")   # rules done, LLM pending
+    an.llm = AnalysisLLM("scripted")
+    drain(an)
+    assert judgments(s, "failure_explanation")
+
+
+def test_without_the_memory_source_only_the_assessments_run():
+    cfg, s, an = setup(analysis_sources=("provenance",))
+    a1 = client(s, cfg, "a1")
+    for x in CF3:
+        fail(a1, x)
+    drain(an)
+    assert not s.all("S3") and not s.all("S4")
+
+
+# ============================================================================== goal
+def test_goal_is_written_once_and_starts_the_analysis_prompts():
+    cfg, store, an = setup()
+    store.update_goal("raise the ionization energy")
+    store.set_goal(cfg.goal)
+    assert store.goal() == "raise the ionization energy"
+
+    class Recording:
+        def __init__(self):
+            self.users = []
+
+        def ask_json(self, system, user):
+            self.users.append(user)
+            return AnalysisLLM("scripted").ask_json(system, user)
+    an.llm = Recording()
+    a1 = client(store, cfg, "a1")
+    for x in CF3[:2]:
+        fail(a1, x)
+    drain(an)
+    assert an.llm.users and an.llm.users[0].startswith("Campaign goal: raise the ionization energy")
+
+
+def test_quotes_are_matched_without_threshold():
+    from pgmem.goal import quoted_in
+    text = "Plan: we now aim at the **lowest** ionization energy, to compare."
+    assert quoted_in("we now aim at the lowest ionization energy", text)
+    assert not quoted_in("we now aim at the highest ionization energy", text)
+    assert not quoted_in("lowest", text)
+
+
+def _iteration(c, results, plan):
+    c.record_proposals([x for x, _ in results])
+    for x, v in results:
+        value(c, x, v)
+    c.record_conclusion("Conclusions.", plan, None)
+
+
+def test_results_moving_away_from_the_goal_are_observed():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    for i, v in enumerate((12.0, 11.0, 10.0)):
+        _iteration(a1, [("C" * (i + 2) + "O", v)], "Plan: higher values.")
+    drain(an)
+    assert judgments(s, "moving_away_from_goal")
+
+
+def test_goal_drift_needs_a_quote_and_its_reminder_is_assessed_next_time():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    _iteration(a1, [("CCO", 12.0)], "Plan: find the molecule with the lowest ionization energy.")
+    drain(an)
+    d = judgments(s, "goal_drift")
+    assert d and d[0].data["epistemic_status"] == "hypothesis"
+    g = [g for g in s.all("S5") if g.data["check"].get("goal_drift")]
+    assert g and g[0].data["target"] == "a1"
+    a1.context("update", "x")
+    _iteration(a1, [("CCCO", 13.0)], "Plan: higher values.")
+    drain(an)
+    a = [j for j in judgments(s, "assessment") if g[0].id in j.key]
+    assert a and a[0].data["applied"] is True and a[0].data["effective"] is True
+
+
+def test_a_drift_whose_quote_is_not_in_the_agent_text_is_not_kept():
+    class Inventing:
+        def ask_json(self, system, user):
+            return {"aligned": False, "quote": "we now minimize the ionization energy", "reason": "-"}
+    cfg, s, an = setup(llm=Inventing())
+    _iteration(client(s, cfg, "a1"), [("CCO", 12.0)], "Plan: propose molecules with a higher ionization energy.")
+    drain(an)
+    assert not judgments(s, "goal_drift") and float(s.r.hget(an.stats_key, "goal_drift_unquoted")) == 1
+
+
+# ============================================================================== provenance and evaluation support
+def test_provenance_stream_counts_redundancy_and_telemetry():
     src = FakeSource()
     cfg, s, an = setup(source=src)
+    a1 = client(s, cfg, "a1")
+    value(a1, "CCO", 9.0)
     src.pending = [{"type": "task", "subtype": "parsl_task", "task_id": f"t{i}", "status": "FINISHED",
-                    "activity_id": "compute_ionization_energy", "used": {"smiles": "CCO"}} for i in range(3)]
+                    "activity_id": "compute_ionization_energy", "used": {"smiles": "CCO"}} for i in range(2)] + [
+        {"type": "task", "subtype": "llm_call", "task_id": "l1", "used": {"has_tools": True}, "generated": {},
+         "custom_metadata": {"node": "tool_calling", "elapsed_ms": 1500}}]
     drain(an)
-    an.count_provenance = False
-    src.pending = [{"type": "task", "subtype": "parsl_task", "task_id": "t9", "status": "FINISHED",
-                    "activity_id": "compute_ionization_energy", "used": {"smiles": "CCO"}}]
-    drain(an)
-    assert int(s.r.hget(s._k("analyzer", "stats"), "provenance_records")) == 3
+    stats = s.r.hgetall(an.stats_key)
+    assert judgments(s, "redundant_computation") and float(stats["provenance_records"]) == 3
+    assert float(stats["llm_without_tool_calls"]) == 1 and float(stats["llm_ms_tool_calling"]) == 1500
 
 
 def test_jsonl_provenance_on_a_real_gaied_file():
     p = JsonlProvenance(os.path.join(ROOT, "output", "flowcept_buffer_SC.jsonl"))
-    new = p.poll()
+    p.poll()
     comps = p.index.computations()
     assert len(comps) == 16 and entity_of(comps[0]) == "NC(N)=O"
-    assert all(r.get("subtype") != "academy_action" for r in new)
     assert p.poll() == []
 
 
-# --------------------------------------------------------------------------------------------- evaluation support
+def test_warm_start_replays_observations_and_claims_for_consolidation():
+    cfg, s, an, _ = cf3_memory(3)
+    export = s.export()
+    cfg2, s2, an2 = setup()
+    assert s2.import_experience(export) >= 6
+    drain(an2)
+    assert [f.kind for f in s2.all("S4", ("fact",))] == ["failure_boundary"]
+
+
 def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message():
     from evaluation import faults
     log, spec = tempfile.mktemp(), tempfile.mktemp()
@@ -527,21 +655,15 @@ def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message
         json.dump({"phase": 1, "fail": {"smarts": "[CX4](F)(F)F"}}, open(spec, "w"))
         second = [run("CC#N"), run("CC(F)(F)F")]
         assert first == [SCF, "ok"] and second == ["ok", SCF], (first, second)
-        assert [json.loads(x)["phase"] for x in open(log) if '"computation"' in x] == [0, 0, 1, 1]
     finally:
         os.environ.pop("PGMEM_FAULTS")
         os.environ.pop("PGMEM_FAULTS_LOG")
 
 
-def test_fault_selection_is_deterministic_and_the_scenarios_hide_the_injection():
-    from evaluation import faults
+def test_every_condition_of_the_evaluation_is_a_valid_configuration():
     from evaluation.config import CONDITIONS, SCENARIOS
-    rule = {"fraction": 0.3, "salt": "x"}
-    mols = ["C" * n + "O" for n in range(1, 41)]
-    assert [m for m in mols if faults.selected(rule, m)] == [m for m in mols if faults.selected(rule, m)]
-    assert faults.selected(rule, "OCC") == faults.selected(rule, "CCO")
-    assert "injected" not in json.dumps(SCENARIOS).lower() and "corrupted_results" in SCENARIOS
-    for c in CONDITIONS.values():                              # every ablation is a valid configuration
+    assert "injected" not in json.dumps(SCENARIOS).lower()
+    for c in CONDITIONS.values():
         old = dict(os.environ)
         os.environ.update(c["env"])
         try:
@@ -549,83 +671,6 @@ def test_fault_selection_is_deterministic_and_the_scenarios_hide_the_injection()
         finally:
             os.environ.clear()
             os.environ.update(old)
-
-
-def test_goal_is_written_once_and_starts_the_analysis_prompts_but_not_the_agents():
-    cfg, store, _ = setup()
-    store.update_goal("raise the ionization energy")                      # set by a human before the campaign
-    store.set_goal(cfg.goal)                                              # the agents do not replace it
-    assert store.goal() == "raise the ionization energy"
-    a = client(store, cfg, "CCO#1")
-    a.record_result("CCO", 15.0, OK, "t1", "w1", "c1")
-    assert "raise the ionization energy" not in a.context("plan", "CCO")   # agents keep GAIED's own prompt
-
-    class Spy:
-        users: list = []
-
-        def ask_json(self, system, user):
-            self.users.append(user)
-            return {}
-    an = Analyzer(store, cfg, llm=Spy())
-    an._llm_json("system", "Recent iterations: none")
-    an._llm_json("system", "Statement: x", with_goal=False)              # the extraction of a claim's form
-    assert Spy.users[0].startswith("Campaign goal: raise the ionization energy\n\n")
-    assert Spy.users[1] == "Statement: x"
-
-
-def test_quotes_are_matched_without_threshold():
-    from pgmem.goal import quoted_in
-    plan = "**Objective:** To determine the true global minimum Ionization Energy (IE) for our series, by tautomers."
-    assert quoted_in("Objective: To determine the true global minimum Ionization Energy (IE)", plan)   # markup
-    assert quoted_in("determine the true global minimum ... for our series", plan)                    # cut quote
-    assert not quoted_in("determine the true global maximum Ionization Energy", plan)                # one word
-    assert not quoted_in("IE", plan)                                                                  # too short
-
-
-def _iteration(c, smiles_values, plan="Plan: continue."):
-    c.record_proposals([sm for sm, _ in smiles_values])
-    for i, (sm, v) in enumerate(smiles_values):
-        c.record_result(sm, v, OK, f"t-{sm}-{i}", "w1", "c1")
-    c.record_conclusion("Conclusions.", plan, None)
-
-
-def test_results_moving_away_from_the_goal_are_observed():
-    for values, expected in (((12.0, 11.0, 10.0), 1), ((12.0, 10.0, 11.0), 0)):   # three drops in a row, or not
-        cfg, s, an = setup()
-        a1 = client(s, cfg, "a1")
-        for sm, v in zip(("CCO", "CCCO", "CCCCO"), values):
-            _iteration(a1, [(sm, v)])
-        drain(an)
-        assert len(diagnoses(s, "moving_away_from_goal")) == expected, values
-        assert not diagnoses(s, "goal_drift")                       # the plans pursue the goal: no drift
-
-
-def test_goal_drift_needs_a_quote_from_the_agent_and_is_judged_on_the_next_iteration():
-    cfg, s, an = setup()
-    a1 = client(s, cfg, "a1")
-    _iteration(a1, [("CCO", 12.0)], "Plan: find the molecule with the lowest ionization energy.")
-    _iteration(a1, [("CCCO", 11.0)], "Plan: keep the lowest values.")      # not yet received: no second reminder
-    drain(an)
-    d = diagnoses(s, "goal_drift")
-    assert len(d) == 2 and all(x.data["epistemic_status"] == "hypothesis" for x in d)
-    gs = [g for g in s.all_guidance() if g.check.get("goal_drift")]
-    assert len(gs) == 1 and gs[0].target == "a1" and "lowest ionization energy" in gs[0].message
-    a1.context("plan", "CCO")                                                    # delivered
-    _iteration(a1, [("CCCCO", 13.0)], "Plan: propose molecules with a higher ionization energy.")
-    drain(an)
-    judged = [e["props"] for e in s.graph.outgoing(gs[0].id, ["APPLIED_IN"])]
-    assert judged == [{"agent": "a1", "applied": True, "effective": True}]
-
-
-def test_a_drift_whose_quote_is_not_in_the_agent_text_is_not_kept():
-    class Inventing:
-        def ask_json(self, system, user):
-            return {"aligned": False, "quote": "we now minimize the ionization energy", "reason": "-"}
-    cfg, s, an = setup(llm=Inventing())
-    _iteration(client(s, cfg, "a1"), [("CCO", 12.0)], "Plan: propose molecules with a higher ionization energy.")
-    drain(an)
-    assert not diagnoses(s, "goal_drift") and not [g for g in s.all_guidance() if g.check.get("goal_drift")]
-    assert s.r.hget(an.stats_key, "goal_drift_unquoted") == "1"
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

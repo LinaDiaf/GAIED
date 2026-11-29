@@ -34,17 +34,13 @@ which <<ENTITIES>> to compute: they cannot change the computation method or its 
 <<ENTITIES>> to propose or avoid. You only propose; nothing you say is taken as a confirmed cause.
 Answer with ONLY a JSON object: {"explanation": "...", "advice": "..."}""")
 
-SUGGEST_DIRECTION = _fill("""You advise an agent of a <<WORKFLOW>> whose recent iterations did not improve its best
-result. Using the team's results, failures and knowledge given below, suggest one concrete change of direction.
-Answer with ONLY a JSON object: {"advice": "..."}""")
-
 DRAFT_PROCEDURE = _fill("""From several failed computations of a <<WORKFLOW>> that show the same pattern, write one
 reusable procedure for future agents. The agents only choose which <<ENTITIES>> to compute (they cannot change the
 computation method or its settings), so the actions are about the <<ENTITIES>> to propose or avoid. Be specific;
-state its limits. The team's knowledge related to the pattern is listed with ids: give the ids of the statements that
+state its limits. The team's established knowledge related to the pattern is listed with ids: give the ids of the facts that
 justify the procedure, if any.
 Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "preconditions": "...", "actions": "...",
-"expected_outcome": "...", "limitations": "...", "justified_by": ["<statement id>", ...]}""")
+"expected_outcome": "...", "limitations": "...", "justified_by": ["<fact id>", ...]}""")
 
 EXTRACT_CLAIM = _fill("""You turn one scientific statement about the <<QUANTITY>> of <<ENTITIES>> into a structured
 claim that can be checked against measured values (in <<UNIT>>). Use exactly one of these forms, or "none" if the
@@ -125,8 +121,6 @@ def scripted(system: str, user: str) -> str:
         m = re.search(r"^.*\blowest\b.*$", user.split("\n\n", 1)[-1], re.M)
         return json.dumps({"aligned": False, "quote": m.group(0).strip(), "reason": "aims at the lowest value"}
                           if m else {"aligned": True, "quote": "", "reason": "pursues the goal"})
-    if system == SUGGEST_DIRECTION:
-        return json.dumps({"advice": "Explore a different scaffold than the last iterations (scripted advice)."})
     if system == DRAFT_PROCEDURE:
         return json.dumps({"text": "Avoid entities that repeatedly fail with this error class.",
                            "trigger": "a proposed entity resembles entities that failed with this error class",
@@ -134,5 +128,5 @@ def scripted(system: str, user: str) -> str:
                            "actions": "replace the entity by one without the shared feature",
                            "expected_outcome": "no new failure of this class",
                            "limitations": "based only on the failures observed in this memory",
-                           "justified_by": re.findall(r"\[(m3:[0-9a-f]+)\]", user)[:1]})
+                           "justified_by": re.findall(r"\[(fact:[0-9a-f]+)\]", user)[:1]})
     return "{}"

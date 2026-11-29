@@ -9,7 +9,6 @@ Needs Redis (REDIS_HOST / REDIS_PORT). Run: python tests/test_pgmem_agent_loop.p
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 import threading
@@ -59,7 +58,8 @@ async def run_agent(seed: str, iterations: int):
 def main() -> int:
     ns = f"loop-{time.time_ns()}"
     os.environ.update({"PGMEM_MODE": "full", "PGMEM_NAMESPACE": ns, "LLM_PROVIDER": "scripted",
-                       "OLLAMA_MODEL": "scripted", "N_XTB_WORKERS": "1", "PGMEM_PROVENANCE": "none"})
+                       "OLLAMA_MODEL": "scripted", "N_XTB_WORKERS": "1", "PGMEM_PROVENANCE": "none",
+                       "PGMEM_PROMOTION_K": "2"})       # the scripted pool has two invalid SMILES
     install_xtb_stub()
     from pgmem.analyzer import Analyzer
     from pgmem.config import Config
@@ -86,34 +86,33 @@ def main() -> int:
     report = an.post_execution()
     dt = time.time() - t0
 
-    m1 = store.all("M1")
-    m2 = store.all("M2")
-    reused = [e for _, b in store.r.xrange(store._k("events")) for e in [b] if b.get("event") == "reused"]
+    obs, s2 = store.all("S1"), store.all("S2")
+    events = store.events()
+    atts, clms = [n for n in s2 if n.type == "att"], [n for n in s2 if n.type == "clm"]
     checks = {
-        "M1 observations recorded, each linked to a task id": bool(m1) and all(
-            any(r.get("task_id") for r in e.prov_refs) for e in m1),
-        "conditions with convergence stored in M1": all("converged" in e.data["conditions"] for e in m1),
-        "invalid SMILES recorded as failures in M2, not M1": any(e.kind == "failure" for e in m2)
-                                                          and not any(e.key == "C1CC" for e in m1),
-        "an attempt (M2) per iteration": sum(1 for e in m2 if e.kind == "attempt") == 6,
-        "knowledge proposed at conclusion (M3), with the evidence its author cites": any(
-            store.graph.outgoing(e.id, ["SUPPORTED_BY"]) for e in store.all("M3")),
-        "results and failures are PART_OF their attempt": all(
-            store.graph.outgoing(e.id, ["PART_OF"]) for e in m1 + [x for x in m2 if x.kind == "failure"]),
-        "results are ABOUT their molecule": all(store.entities_of(e.id) for e in m1),
-        "second agent reused the first agent's results": len(reused) > 0,
-        "analysis agent wrote diagnoses": any(e.kind == "diagnosis" for e in m2),
-        "recurring failures produced a procedure (M4) DERIVED_FROM them": bool(store.all("M4")) and all(
-            store.graph.outgoing(p.id, ["DERIVED_FROM"]) for p in store.all("M4")),
-        "guidance delivered to an agent during execution": any(g.delivered for g in store.all_guidance()),
-        "guidance was judged (APPLIED_IN)": any(store.graph.outgoing(g.id, ["APPLIED_IN"])
-                                                for g in store.all_guidance()),
-        "statements received a verdict": bool(store.all_verifications()),
-        "agents consulted the memory on demand (query_memory tool)": any(
-            b.get("event") == "memory_query" for _, b in store.r.xrange(store._k("events"))),
+        "S1 observations recorded, each linked to a task id": bool(obs) and all(
+            any(r.get("task_id") for r in o.prov) for o in obs),
+        "conditions with convergence stored with the values": all(
+            "converged" in o.data["conditions"] for o in obs if o.kind == "value"),
+        "invalid SMILES recorded as failed observations": any(o.kind == "failed" and o.key == "C1CC" for o in obs),
+        "an attempt (S2) per iteration": len(atts) == 6,
+        "observations are ABOUT their entity and RAN by an attempt": all(
+            store.graph.outgoing(o.id, ["ABOUT"]) for o in obs if o.kind == "value") and all(
+            store.graph.incoming(o.id, ["RAN"]) for o in obs),
+        "statements (S2) with the evidence their author cites": any(
+            store.graph.outgoing(c.id, ["SUPPORTED_BY"]) for c in clms),
+        "second agent reused the first agent's results": any(e["event"] == "reused" for e in events),
+        "analysis agent wrote judgments (S3)": any(j.kind == "diagnosis" for j in store.all("S3")),
+        "statements received a verdict (S3)": any(j.kind == "verdict" for j in store.all("S3")),
+        "a failure boundary was consolidated (S4) with a procedure DERIVED_FROM it": bool(
+            store.all("S4", ("fact",))) and all(store.graph.outgoing(p.id, ["DERIVED_FROM"])
+                                                for p in store.all("S4", ("proc",))),
+        "guidance (S5) delivered to an agent during execution": any(store.deliveries(g.id) for g in store.all("S5")),
+        "guidance was assessed on the next attempt": any(j.kind == "assessment" for j in store.all("S3")),
+        "agents consulted the memory on demand (query_memory tool)": any(e["event"] == "memory_query"
+                                                                         for e in events),
         "prompts received task-related results (context events with entities)": any(
-            b.get("event") == "context" and json.loads(b["payload"])["entities"]
-            for _, b in store.r.xrange(store._k("events"))),
+            e["event"] == "context" and e["payload"]["entities"] for e in events),
     }
     # two agents with the same seed at the same time: the lock must prevent simultaneous duplicate computations
     ns2 = ns + "-parallel"
@@ -123,12 +122,13 @@ def main() -> int:
         return await asyncio.gather(run_agent("CNC(N)=O", 2), run_agent("CNC(N)=O", 2))
     asyncio.run(both())
     store2 = MemoryStore.connect(cfg.redis_host, cfg.redis_port, ns2)
-    tasks = {e.key: len({r["task_id"] for r in e.prov_refs if r.get("task_id")}) for e in store2.all("M1")}
-    waits = [b for _, b in store2.r.xrange(store2._k("events")) if b.get("event") == "waited"]
+    tasks = {o.key: len({r["task_id"] for r in o.prov if r.get("task_id")}) for o in store2.all("S1")
+             if o.kind == "value"}
+    waits = [e for e in store2.events() if e["event"] == "waited"]
     print(f"   parallel run: {len(tasks)} molecules, computations per molecule {sorted(set(tasks.values()))}, "
           f"{len(waits)} waits")
     checks["parallel agents: each molecule computed once (lock)"] = bool(tasks) and max(tasks.values()) == 1
-    checks["parallel agents: no lock left behind"] = not list(store2.r.scan_iter(store2._k("claim", "*")))
+    checks["parallel agents: no lock left behind"] = not list(store2.r.scan_iter(store2._k("lock", "*")))
     store2.reset()
     # the scripted model runs out of molecules, then answers without any tool call: the agent must not block
     ns3 = ns + "-notools"
@@ -141,13 +141,12 @@ def main() -> int:
     finally:
         os.environ.pop("SCRIPTED_PROPOSALS")
         MemoryStore.connect(cfg.redis_host, cfg.redis_port, ns3).reset()
-    print(f"two agents x 3 iterations in {dt:.1f} s; memory {report['memory']}; guidance {report['guidance']}")
-    for e in m2:
-        if e.kind == "diagnosis":
-            print(f"   diagnosis [{e.data['problem_type']} / {e.data['epistemic_status']}] {e.text}")
-    for g in store.all_guidance():
-        judged = [x["props"] for x in store.graph.outgoing(g.id, ["APPLIED_IN"])]
-        print(f"   guidance -> {g.target}: delivered {len(g.delivered)}, judged {judged}: {g.message[:90]}")
+    print(f"two agents x 3 iterations in {dt:.1f} s; spaces {report['spaces']}; guidance {report['guidance']}")
+    for j in store.all("S3"):
+        if j.kind != "verdict":
+            print(f"   S3 {j.kind} [{j.data['rule']}] {j.text[:110]}")
+    for n in store.all("S4") + store.all("S5"):
+        print(f"   {n.space} {n.type}: delivered to {sorted(store.deliveries(n.id))}: {n.text[:90]}")
     failed = [k for k, ok in checks.items() if not ok]
     for k, ok in checks.items():
         print("ok  " if ok else "FAIL", k)

@@ -1,21 +1,24 @@
 """
-Nodes of the shared memory. The memory is a property graph: its nodes are the entries M1-M4, the domain's entities
-and their features (pgmem/domain.py) and the analysis agent's guidance; every relation between nodes is an edge of pgmem/graph.py,
-never a field of an entry. An entry holds only what describes it, plus its references to Flowcept (ProvRef), which
-are external identifiers, not nodes.
+The nodes of the shared memory, organized in five spaces. A space is defined by who writes it and what question it
+answers; each space has a single writer, its own node types, its own life cycle and its own topic (pgmem/store.py).
 
-  M1  result      What was observed?            a measured value with its experimental conditions
-  M2  attempt     What happened?                one iteration of an agent: what it proposed, whether it improved
-      failure                                   a computation that failed, with its failure class
-      diagnosis                                 the analysis agent's reading of a problem (rule, problem type)
-  M3  knowledge   What was learned?             a statement, its scope, epistemic status and uncertainty
-  M4  procedure   How should an agent act?      trigger, preconditions, actions, expected outcome, limitations
+  S1 observations   What happened?                   written by code only (the tool wrapper, from the computation)
+     obs            one computation: entity, outcome (a value or a failure class), conditions, Flowcept task
+  S2 experiences    What did the agents do and say?  written by each scientific agent, for itself
+     att            one iteration: plan and conclusion excerpts, proposals, what was known when proposing
+     clm            one statement of an agent, with the epistemic status it declares (a candidate, never a fact)
+  S3 judgments      What does the analysis agent conclude about it?   written by the analysis agent
+     jdg            kind diagnosis | verdict | assessment | explanation | retraction (append-only)
+  S4 consolidated   What does the team know and know how to do?       written by the analysis agent, by promotion
+     fact           kind feature_effect | failure_boundary: a generalization that passed the promotion rule
+     proc           a procedure for a failure class on entities with a feature, derived from a failure boundary
+  S5 guidance       What should an agent do now?     written by the analysis agent, read by the scientific agents
+     gd             a message to one agent or all, with a machine-checkable expectation
 
-Reliability has two independent axes. The epistemic status is declared by the author of a statement (an agent or
-the analysis agent): observation (what was seen), hypothesis (what is supposed), explanation (a proposed cause). The
-verdict (supported, contradicted, inconclusive) is computed by code from the evidence and kept apart
-(pgmem/verification.py). An entry is never rewritten: a duplicate is merged into it by appending its Flowcept
-references, and the merge is written in its history.
+Nodes are immutable. What changes is expressed by new nodes and edges: a new verdict supersedes the previous one, a
+retraction withdraws a fact, an assessment records what a piece of guidance gave. Two independent reliability axes:
+the epistemic status an author declares (observation, hypothesis, explanation) and the verdict computed by code
+(supported, contradicted, inconclusive), kept in different spaces (S2 and S3).
 """
 from __future__ import annotations
 
@@ -26,15 +29,25 @@ from typing import Any
 
 from .domain import DOMAIN
 
-CATEGORIES = ("M1", "M2", "M3", "M4")
-KINDS = {"M1": ("result",), "M2": ("attempt", "failure", "diagnosis"), "M3": ("knowledge",), "M4": ("procedure",)}
+SPACES = ("S1", "S2", "S3", "S4", "S5")
+TYPES = {"obs": "S1", "att": "S2", "clm": "S2", "jdg": "S3", "fact": "S4", "proc": "S4", "gd": "S5"}
+SPACE_TYPES = {s: tuple(t for t, sp in TYPES.items() if sp == s) for s in SPACES}
+LEVEL = {"ent": 0, "feat": 0, "S1": 1, "S2": 2, "S3": 3, "S4": 4, "S5": 5}
 EPISTEMIC_STATUS = ("observation", "hypothesis", "explanation")
-# problem types the analysis agent must tell apart in its diagnoses
+JUDGMENT_KINDS = ("diagnosis", "verdict", "assessment", "explanation", "retraction")
+FACT_KINDS = ("feature_effect", "failure_boundary")
+# the problem types the analysis agent tells apart in its diagnoses and guidance
 PROBLEM_TYPES = ("technical_failure", "data_quality", "workflow", "scientific_contradiction")
+ANALYST = "analysis-agent"
+CODE = "code"
 
 
-def new_id(prefix: str) -> str:
-    return f"{prefix.lower()}:{uuid.uuid4().hex[:12]}"
+def node_type(node_id: str) -> str:
+    return node_id.split(":", 1)[0]
+
+
+def space_of(node_id: str) -> str | None:
+    return TYPES.get(node_type(node_id))
 
 
 def now() -> float:
@@ -49,137 +62,121 @@ def feature_node(name: str) -> str:
     return f"feat:{name}"
 
 
-@dataclass
-class ProvRef:
-    """Reference to a Flowcept record (task, workflow, campaign); the details stay in Flowcept."""
-    task_id: str | None = None
-    workflow_id: str | None = None
-    campaign_id: str | None = None
-    subtype: str | None = None
-    activity_id: str | None = None
-
-    def to_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if v is not None}
-
-
-@dataclass
-class Entry:
-    category: str
-    kind: str
-    text: str                            # one human-readable sentence
-    key: str = ""                        # exact-retrieval key: canonical entity, agent, rule key...
-    author: str = ""
-    campaign_id: str | None = None
-    prov_refs: list[dict] = field(default_factory=list)
-    data: dict[str, Any] = field(default_factory=dict)  # what describes the entry (see the constructors below)
-    id: str = ""
-    created_at: float = 0.0
-    history: list[dict] = field(default_factory=list)   # merges of duplicates
-
-    def __post_init__(self) -> None:
-        if self.category not in CATEGORIES or self.kind not in KINDS[self.category]:
-            raise ValueError(f"unknown entry type {self.category}/{self.kind}")
-        self.id = self.id or new_id(self.category)
-        self.created_at = self.created_at or now()
-
-    def to_dict(self) -> dict:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, d: dict) -> "Entry":
-        return cls(**d)
-
-
 def _status(s: str) -> str:
     if s not in EPISTEMIC_STATUS:
         raise ValueError(f"epistemic status must be one of {EPISTEMIC_STATUS}")
     return s
 
 
-# --------------------------------------------------------------------------------------------- constructors
-def result(entity: str, quantity: str, value: float, unit: str, conditions: dict, author: str, prov: ProvRef,
-           campaign_id: str | None = None, spelling: str = "") -> Entry:
-    """M1: a measurement, its conditions and the Flowcept task that produced it."""
-    return Entry("M1", "result", f"{quantity} of {entity} = {value:.6g} {unit}", key=entity, author=author,
-                 campaign_id=campaign_id, prov_refs=[prov.to_dict()],
-                 data={"entity": entity, "quantity": quantity, "value": value, "unit": unit,
-                       "conditions": conditions, "spelling": spelling or entity})
-
-
-def attempt(text: str, author: str, iteration: int, proposed: list[str], proposed_at: float | None,
-            reused: list[str], improved: bool | None, best_before: float | None, best_after: float | None,
-            plan_excerpt: str = "", conclusion_excerpt: str = "", prov_refs: list[dict] | None = None,
-            campaign_id: str | None = None) -> Entry:
-    """M2: one iteration of an agent. Its results and failures point to it (PART_OF edges). The excerpts of its plan
-    and conclusions are what the analysis agent reads to check that the agent still pursues the campaign goal."""
-    return Entry("M2", "attempt", text, key=author, author=author, campaign_id=campaign_id,
-                 prov_refs=prov_refs or [],
-                 data={"iteration": iteration, "proposed": proposed, "proposed_at": proposed_at, "reused": reused,
-                       "improved": improved, "best_before": best_before, "best_after": best_after,
-                       "plan_excerpt": plan_excerpt, "conclusion_excerpt": conclusion_excerpt})
-
-
-def failure(entity: str, failure_class: str, error: str, author: str, iteration: int, spelling: str,
-            prov_refs: list[dict] | None = None, campaign_id: str | None = None) -> Entry:
-    """M2: a computation that failed."""
-    return Entry("M2", "failure", f"Computation of {entity} failed ({failure_class})", key=entity, author=author,
-                 campaign_id=campaign_id, prov_refs=prov_refs or [],
-                 data={"failure_class": failure_class, "error": error[:500], "iteration": iteration,
-                       "spelling": spelling})
-
-
-def diagnosis(rule: str, key: str, text: str, problem_type: str, epistemic_status: str, author: str,
-              context: dict | None = None, prov_refs: list[dict] | None = None,
-              campaign_id: str | None = None) -> Entry:
-    """M2: the analysis agent's reading of a problem; what it is based on are DIAGNOSED_FROM edges."""
-    if problem_type not in PROBLEM_TYPES:
-        raise ValueError(f"problem type must be one of {PROBLEM_TYPES}")
-    return Entry("M2", "diagnosis", text, key=key, author=author, campaign_id=campaign_id,
-                 prov_refs=prov_refs or [],
-                 data={"rule": rule, "problem_type": problem_type, "epistemic_status": _status(epistemic_status),
-                       "context": context or {}})
-
-
-def knowledge(statement: str, epistemic_status: str, author: str, scope: str = "", uncertainty: str = "",
-              prov_refs: list[dict] | None = None, campaign_id: str | None = None) -> Entry:
-    """M3: a scientific statement; its evidence are SUPPORTED_BY / CONTRADICTED_BY edges."""
-    return Entry("M3", "knowledge", statement, author=author, campaign_id=campaign_id, prov_refs=prov_refs or [],
-                 data={"scope": scope, "epistemic_status": _status(epistemic_status), "uncertainty": uncertainty})
-
-
-def procedure(text: str, trigger: str, preconditions: str, actions: str, expected_outcome: str, limitations: str,
-              author: str, key: str, failure_class: str, feature: str | None, prov_refs: list[dict] | None = None,
-              campaign_id: str | None = None) -> Entry:
-    """M4: reusable guidance for one failure class, on entities with one feature (None: any entity). The
-    experiences it comes from are DERIVED_FROM edges, the knowledge that justifies it JUSTIFIED_BY edges, and its
-    applications the APPLIED_IN edges of the guidance that applied it."""
-    return Entry("M4", "procedure", text, key=key, author=author, campaign_id=campaign_id, prov_refs=prov_refs or [],
-                 data={"trigger": trigger, "preconditions": preconditions, "actions": actions,
-                       "expected_outcome": expected_outcome, "limitations": limitations,
-                       "failure_class": failure_class, "feature": feature})
-
-
 @dataclass
-class Guidance:
-    """A message of the analysis agent to scientific agents. It is a node of the graph: what it applies or is based
-    on (APPLIES) and where it was applied (APPLIED_IN) are edges; `delivered` is its delivery log."""
-    message: str
-    problem_type: str | None
-    epistemic_status: str
-    target: str = "*"                    # an agent name, or "*" for every agent
-    check: dict = field(default_factory=dict)   # machine-checkable part: {"avoid_keys": [...], "failure_class": ...}
+class Node:
+    type: str                            # obs, att, clm, jdg, fact, proc, gd
+    text: str                            # one human-readable sentence
+    author: str                          # the writer of the space (code, an agent, the analysis agent)
+    key: str = ""                        # exact-retrieval key: entity, agent, rule key...
+    kind: str = ""                       # sub-type within the node type (judgment kind, fact kind)
+    data: dict[str, Any] = field(default_factory=dict)
+    prov: list[dict] = field(default_factory=list)      # Flowcept references (task, workflow, campaign)
+    campaign_id: str | None = None
     id: str = ""
     created_at: float = 0.0
-    delivered: list[dict] = field(default_factory=list)     # {agent, node, t}
 
     def __post_init__(self) -> None:
-        _status(self.epistemic_status)
-        self.id = self.id or new_id("G")
+        if self.type not in TYPES:
+            raise ValueError(f"unknown node type {self.type}")
+        self.id = self.id or f"{self.type}:{uuid.uuid4().hex[:12]}"
         self.created_at = self.created_at or now()
+
+    @property
+    def space(self) -> str:
+        return TYPES[self.type]
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Guidance":
+    def from_dict(cls, d: dict) -> "Node":
         return cls(**d)
+
+
+# ============================================================================== S1 observations
+def observation(entity: str, spelling: str, value: float | None, failure_class: str | None, error: str,
+                conditions: dict, agent: str, iteration: int, prov: dict, campaign_id: str | None = None) -> Node:
+    """One computation and its outcome: a value, or a failure class (exactly one of them)."""
+    if (value is None) == (failure_class is None):
+        raise ValueError("an observation has either a value or a failure class")
+    q, unit = DOMAIN.quantity, DOMAIN.unit
+    text = (f"{q} of {entity} = {value:.6g} {unit}".rstrip() if value is not None
+            else f"computation of {entity} failed ({failure_class})")
+    return Node("obs", text, CODE, key=entity, kind="value" if value is not None else "failed",
+                data={"entity": entity, "spelling": spelling or entity, "quantity": q, "unit": unit, "value": value,
+                      "failure_class": failure_class, "error": (error or "")[:500], "conditions": conditions,
+                      "agent": agent, "iteration": iteration},
+                prov=[prov], campaign_id=campaign_id)
+
+
+# ============================================================================== S2 experiences
+def attempt(agent: str, iteration: int, proposed: list[str], proposed_at: float | None, known: list[str],
+            failed: list[str], reused: list[str], plan_excerpt: str, conclusion_excerpt: str,
+            prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
+    """One iteration of an agent, as the agent lived it: what it planned, proposed and concluded, and what the
+    memory already held about its proposals when it made them. Its outcome is not stored: it is read from the
+    observations it RAN (no copy of S1)."""
+    return Node("att", f"{agent}, iteration {iteration}: {len(proposed)} proposed, {len(reused)} reused",
+                agent, key=agent,
+                data={"iteration": iteration, "proposed": proposed, "proposed_at": proposed_at, "known": known,
+                      "failed": failed, "reused": reused, "plan_excerpt": plan_excerpt,
+                      "conclusion_excerpt": conclusion_excerpt},
+                prov=prov or [], campaign_id=campaign_id)
+
+
+def claim(statement: str, epistemic_status: str, agent: str, iteration: int, scope: str = "",
+          uncertainty: str = "", prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
+    """A statement of an agent. The evidence it cites are edges of origin llm (SUPPORTED_BY, CONTRADICTED_BY,
+    EXPLAINS); whether the results agree is a verdict in S3, never a field of the claim."""
+    return Node("clm", statement, agent, key=f"{agent}|{iteration}",
+                data={"epistemic_status": _status(epistemic_status), "scope": scope, "uncertainty": uncertainty,
+                      "iteration": iteration},
+                prov=prov or [], campaign_id=campaign_id)
+
+
+# ============================================================================== S3 judgments
+def judgment(kind: str, rule: str, key: str, text: str, epistemic_status: str, problem_type: str | None = None,
+             data: dict | None = None, prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
+    if kind not in JUDGMENT_KINDS:
+        raise ValueError(f"judgment kind must be one of {JUDGMENT_KINDS}")
+    if problem_type is not None and problem_type not in PROBLEM_TYPES:
+        raise ValueError(f"problem type must be one of {PROBLEM_TYPES}")
+    return Node("jdg", text, ANALYST, key=key, kind=kind,
+                data={"rule": rule, "epistemic_status": _status(epistemic_status), "problem_type": problem_type,
+                      **(data or {})},
+                prov=prov or [], campaign_id=campaign_id)
+
+
+# ============================================================================== S4 consolidated memory
+def fact(kind: str, key: str, text: str, data: dict, campaign_id: str | None = None) -> Node:
+    if kind not in FACT_KINDS:
+        raise ValueError(f"fact kind must be one of {FACT_KINDS}")
+    return Node("fact", text, ANALYST, key=key, kind=kind, data=data, campaign_id=campaign_id)
+
+
+def procedure(key: str, text: str, trigger: str, actions: str, expected_outcome: str, limitations: str,
+              failure_class: str, feature: str | None, campaign_id: str | None = None) -> Node:
+    """Reusable know-how for one failure class on entities with one feature; its record (applied, effective) is
+    read from the assessments that ASSESS it."""
+    return Node("proc", text, ANALYST, key=key,
+                data={"trigger": trigger, "actions": actions, "expected_outcome": expected_outcome,
+                      "limitations": limitations, "failure_class": failure_class, "feature": feature},
+                campaign_id=campaign_id)
+
+
+# ============================================================================== S5 guidance
+def guidance(message: str, problem_type: str, epistemic_status: str, target: str, check: dict,
+             campaign_id: str | None = None) -> Node:
+    """A message to one agent ("*": every agent). `check` is what the next attempt of the agent is judged on."""
+    if problem_type not in PROBLEM_TYPES:
+        raise ValueError(f"problem type must be one of {PROBLEM_TYPES}")
+    return Node("gd", message, ANALYST, key=target,
+                data={"problem_type": problem_type, "epistemic_status": _status(epistemic_status), "target": target,
+                      "check": check},
+                campaign_id=campaign_id)

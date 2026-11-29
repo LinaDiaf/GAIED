@@ -29,7 +29,7 @@ from domains.chemistry import FEATURES
 DIFFERENT_SEEDS = "CNC(N)=O,CC1=C(O)N=C(O)N1"     # GAIED's default seeds: two agents exploring different regions
 SAME_SEEDS = "CNC(N)=O,CNC(N)=O"                  # two agents starting from the same molecule
 SWITCH_AFTER_ITERATIONS = 4                       # iterations of all agents before the failing motif changes
-DESIGN = "pgmem-v3.2"        # written in every run: runs of another design are never mixed into a series
+DESIGN = "pgmem-v4"        # written in every run: runs of another design are never mixed into a series
 
 # the failing motifs, chosen from the probe with the paper's model (evaluation.motif_frequency): the two most proposed
 # motifs that neither seed carries (amide and heteroaromatic nitrogen are the seeds' own motifs)
@@ -64,6 +64,8 @@ CONDITIONS: dict[str, dict] = {
     "full-no-graph": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,semantic"}, "analyzer": True},
     "full-no-semantic": {"env": {"PGMEM_MODE": "full", "PGMEM_CHANNELS": "bm25,graph"}, "analyzer": True},
     "full-scheduled-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ON_DEMAND": "false"}, "analyzer": True},
+    "full-no-consolidation": {"env": {"PGMEM_MODE": "full", "PGMEM_CONSOLIDATION": "false"}, "analyzer": True},
+    "full-no-routing": {"env": {"PGMEM_MODE": "full", "PGMEM_ROUTING": "false"}, "analyzer": True},
     "full-direct-impact": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_DEPTH": "1"}, "analyzer": True},
     "full-memory-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_SOURCES": "memory"}, "analyzer": True},
     "full-provenance-only": {"env": {"PGMEM_MODE": "full", "PGMEM_ANALYSIS_SOURCES": "provenance"}, "analyzer": True},

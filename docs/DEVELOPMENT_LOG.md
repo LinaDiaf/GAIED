@@ -74,3 +74,29 @@ removed: it was the only domain-specific channel, and the graph channel already 
 entries through shared features. Retrieval has three channels (BM25, semantic, graph); the `full-no-chem` ablation
 is gone. Results of design pgmem-v3.1 are not comparable and are not mixed with new runs (memories exported before
 this change use the old node names; `evaluation.metrics` reads the new ones).
+
+## pgmem v4: a differentiated memory (evaluation design pgmem-v4)
+
+Reasons: the supervisor's review of v3 (one store whose categories were a field, one event topic read and written by
+the analysis agent, results duplicated between M1 and M2, interpretations stored with the facts they interpret) and
+the memory systems the paper cites (Mnemo: differentiated spaces, routing, a judgment layer; Magnolia: tiers with
+promotion; Liu et al.: facts and skills, failures as guardrails; CASCADE: shared skills), together with recent online
+provenance analysis (Flowcept's provenance agent, PROV-AGENT, prescriptive provenance).
+
+What changed:
+- five spaces, each with one writer, its own keys, node types, life cycle and topic: S1 observations (code), S2
+  experiences (each agent), S3 judgments, S4 consolidated knowledge, S5 guidance (the analysis agent); writers and
+  edge ownership are enforced by the store; edges point to earlier nodes, so the graph is acyclic;
+- a failed computation is an observation (S1) like a value; an attempt stores what the agent did, not its outcome,
+  which is read from the observations it RAN; verdicts are judgments (S3) that supersede each other;
+- consolidation: failure boundaries and feature effects are promoted to S4 with k = 3 independent results and
+  withdrawn when later results stop supporting them; procedures are derived from failure boundaries;
+- routing: each LangGraph node reads the spaces it needs (`update`, which re-plans every iteration, also receives the
+  team's best results);
+- the analysis agent subscribes to S1, S2 and Flowcept only; its per-event state is O(1) (indexes, counters,
+  sufficient statistics, a bounded value window); new rule: anomalous values (modified z-score); assessments of the
+  guidance and procedures an agent received; telemetry from Flowcept's LLM records;
+- removed: the generic no-improvement advice, guidance on redundant computations and repeated proposals (judgments
+  kept), procedures pushed as guidance, the `task_error` and `repeated_failure` diagnoses;
+- evaluation: ablations `full-no-consolidation` and `full-no-routing`; warm start from an earlier run's memory;
+  consolidation metrics. Results of earlier designs are not comparable.

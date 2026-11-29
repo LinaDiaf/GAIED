@@ -1,7 +1,7 @@
 """
 Gather everything about the campaigns of one memory namespace into one zip file, to share the results:
-  - the memory export (entries M1-M4, relations, guidance, verdicts) as JSON;
-  - the event stream (proposals, results, failures, reuses, waits...) as JSON;
+  - the memory export (the five spaces, the relations, the deliveries) as JSON;
+  - the events of the five topics and the operational log (retrievals, waits, deliveries) as JSON;
   - the Flowcept provenance files (JSONL) of the campaigns recorded in that memory;
   - the post-execution analysis reports (JSON and Markdown) of that namespace;
   - any extra file given with --add (for example a saved console log).
@@ -77,7 +77,7 @@ def main(argv: list[str] | None = None) -> None:
     s = MemoryStore.connect(os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379")),
                             a.namespace)
     export = s.export()
-    counts = {c: s.count(c) for c in ("M1", "M2", "M3", "M4")}
+    counts = {c: s.count(c) for c in ("S1", "S2", "S3", "S4", "S5")}
     ids = campaign_ids(export)
     prov = provenance_files(ids, a.jsonl) if ids else []
     reps = reports(s.ns, a.reports)
@@ -86,9 +86,7 @@ def main(argv: list[str] | None = None) -> None:
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(f"{a.namespace}_memory.json", json.dumps(export, indent=1, default=str))
-        events = [{"id": i, "event": f.get("event"), "t": f.get("t"), "payload": json.loads(f.get("payload") or "{}")}
-                  for i, f in s.r.xrange(s._k("events"))]
-        z.writestr(f"{a.namespace}_events.json", json.dumps(events, indent=1, default=str))
+        z.writestr(f"{a.namespace}_events.json", json.dumps(s.events(), indent=1, default=str))
         for folder, paths in (("provenance", prov), ("analysis", reps), ("extra", extra)):
             for p in paths:
                 z.write(p, arcname=f"{folder}/{os.path.basename(p)}")

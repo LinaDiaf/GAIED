@@ -36,8 +36,8 @@ def setup():
 
 
 def drain(an):
-    for _ in range(60):
-        if not an.step(block_ms=10, retry_idle_ms=0):
+    for _ in range(200):
+        if not an.step(block_ms=0, retry_idle_ms=0):
             break
 
 
@@ -46,7 +46,7 @@ def alloy_memory():
     a1 = MemoryClient(s, cfg, "a1")
     for x, v in (("Fe70Ni30", 310.0), ("Ni50Fe50", 290.0)):
         a1.record_result(x, v, COND, f"t-{x}", "w1", "c1")
-    for x in ("Cr20Fe80", "Ni70Cr30"):
+    for x in ("Cr20Fe80", "Ni70Cr30", "Cr10Co90"):
         a1.record_failure(x, "solver diverged", f"t-{x}", "w1", "c1")
     drain(an)
     return cfg, s, an, a1
@@ -61,16 +61,17 @@ def test_the_domain_is_plugged_in_without_chemistry():
 
 def test_entities_get_the_domain_identity_and_features():
     cfg, s, _, _ = alloy_memory()
-    assert [e.key for e in s.by_key("M1", "Fe50Ni50")] == ["Fe50Ni50"]       # one spelling per entity
+    assert [o.key for o in s.by_key("S1", "Fe50Ni50")] == ["Fe50Ni50"]       # one spelling per entity
     feats = {e["target"] for e in s.graph.outgoing("ent:Cr20Fe80", ["HAS_FEATURE"])}
     assert feats == {"feat:cr", "feat:fe"}, feats
 
 
-def test_recurring_failures_of_a_feature_give_a_procedure_and_guidance():
+def test_recurring_failures_of_a_feature_are_consolidated_with_a_procedure_and_guidance():
     cfg, s, _, _ = alloy_memory()
-    procs = s.all("M4")
-    assert [p.key for p in procs] == ["diverged|cr"] and s.features_of(procs[0].id) == ["cr"]
-    msgs = [g.message for g in s.all_guidance()]
+    facts = s.all("S4", ("fact",))
+    assert [f.key for f in facts] == ["diverged|cr"] and s.features_of(facts[0].id) == ["cr"]
+    assert [p.key for p in s.all("S4", ("proc",))] == ["proc|diverged|cr"]
+    msgs = [g.text for g in s.all("S5")]
     assert any("alloys with the element cr" in m for m in msgs), msgs
 
 
@@ -78,9 +79,9 @@ def test_retrieval_and_applicability_work_through_the_graph():
     cfg, s, _, _ = alloy_memory()
     q = retrieval.build_query("Next: try Cr10Ni90")
     assert q.entities == ["Cr10Ni90"] and q.features == {"cr", "ni"}
-    hits = retrieval.retrieve(s, "M2", q, 5, ("graph",), kinds=("failure",))
-    assert {e.key for e, _, _ in hits} == {"Cr20Fe80", "Cr30Ni70"}
-    assert [why for p in s.all("M4") if (why := retrieval.applicable(p, q, s))]
+    hits = retrieval.retrieve(s, "S1", q, 5, ("graph",), keep=lambda n: n.kind == "failed")
+    assert {n.key for n, _, _ in hits} == {"Cr20Fe80", "Cr30Ni70", "Co90Cr10"}
+    assert [why for p in s.all("S4", ("proc",)) if (why := retrieval.applicable(p, q, s))]
 
 
 def test_statements_are_checked_in_the_domain_unit():
@@ -88,7 +89,7 @@ def test_statements_are_checked_in_the_domain_unit():
     a1.record_conclusion("Results.\nKNOWLEDGE\n" + '[{"statement": "The yield strength of Fe70Ni30 is above 300", '
                          '"epistemic_status": "observation", "supporting": ["Fe70Ni30"]}]', "plan", None)
     drain(an)
-    ver = [v for k, v in s.all_verifications().items() if k.startswith("m3:")]
+    ver = [j.data for j in s.all("S3") if j.kind == "verdict"]
     assert ver and ver[0]["verdict"] == "supported" and "MPa" in ver[0]["reason"], ver
 
 
@@ -108,8 +109,9 @@ c = MemoryClient(s, cfg, "a1")
 c.record_result("sample-17", 4.2, {}, "t1", "w1", "c1")
 c.record_failure("sample-18", "crashed", "t2", "w1", "c1")
 assert DOMAIN.name == "generic" and cfg.goal == ""
-assert s.entities_of(s.all("M1")[0].id) == ["sample-17"] and not s.graph.outgoing("ent:sample-17", ["HAS_FEATURE"])
-hits = retrieval.retrieve(s, "M1", retrieval.build_query("", ["sample-17"]), 5, cfg.channels)
+assert s.entities_of(s.all("S1")[0].id) == ["sample-17"] and not s.graph.outgoing("ent:sample-17", ["HAS_FEATURE"])
+hits = retrieval.retrieve(s, "S1", retrieval.build_query("", ["sample-17"]), 5, cfg.channels,
+                          keep=lambda n: n.kind == "value")
 assert [e.key for e, _, _ in hits] == ["sample-17"]
 assert "rdkit" not in sys.modules and "domains.chemistry" not in sys.modules
 print("base domain ok")

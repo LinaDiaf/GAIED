@@ -545,10 +545,10 @@ class XTBSimulationAgent(Agent):
             try:
                 ionization_energy, info = await _run_xtb(xtb_task_id)
             except Exception as exc:
-                if memory is not None:  # [pgmem] technical failure -> M2
+                if memory is not None:  # [pgmem] failed observation -> S1
                     memory.record_failure(smiles, str(exc), xtb_task_id, workflow_id, campaign_id)
                 raise
-            if memory is not None:  # [pgmem] observation -> M1, linked to the Flowcept task
+            if memory is not None:  # [pgmem] observation -> S1, linked to the Flowcept task
                 memory.record_result(smiles, ionization_energy, info or {}, xtb_task_id, workflow_id, campaign_id)
         finally:
             if memory is not None:  # [pgmem] released after the result or failure is stored
@@ -856,7 +856,7 @@ class XTBSimulationAgent(Agent):
                 ],
             )
             logger.info(f'Conclusions: {response}')
-            if memory is not None:  # [pgmem] proposed knowledge (M3) and this attempt (M2)
+            if memory is not None:  # [pgmem] the agent's statements and this attempt -> S2
                 try:
                     response.content = memory.record_conclusion(
                         response.content, state.plan, getattr(response, '_prov', None))

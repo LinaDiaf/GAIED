@@ -1,6 +1,6 @@
 """
-Print what the shared memory holds: entries per category with their neighbors in the graph, the relations by type,
-and the analysis agent's guidance with its judgement.
+Print what the shared memory holds: the nodes of each space completed with what the other spaces say about them,
+and the relations by type.
 
     python -m pgmem.show                    namespace from PGMEM_NAMESPACE (default "default")
     python -m pgmem.show --json out.json    also export everything to a JSON file
@@ -13,6 +13,7 @@ import os
 
 from .goal import ranked
 from .retrieval import describe
+from .schema import SPACES
 from .store import MemoryStore
 
 
@@ -25,25 +26,19 @@ def main(argv: list[str] | None = None) -> None:
     s = MemoryStore.connect(os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379")),
                             a.namespace)
     print(s.goal_text() or "no campaign goal recorded", end="\n\n")
-    print(f"namespace {a.namespace}: " + ", ".join(f"{c}={s.count(c)}" for c in ("M1", "M2", "M3", "M4")))
+    print(f"namespace {a.namespace}: " + ", ".join(f"{c}={s.count(c)}" for c in SPACES))
     print("relations: " + ", ".join(f"{k}={v}" for k, v in sorted(s.graph.count_by_type().items())))
-    print("\nM1 results (best first)")
-    for e in ranked(s.all("M1"))[:a.limit]:
-        print(f"  {describe(s, e)}  tasks={len(e.prov_refs)}  by {e.author}")
-    print("\nM2 experiences")
-    for e in s.all("M2")[-a.limit * 2:]:
-        print(f"  ({e.kind}) {describe(s, e)}")
-    print("\nM3 knowledge")
-    for e in s.all("M3")[-a.limit:]:
-        print(f"  {describe(s, e)}  by {e.author}")
-    print("\nM4 procedures")
-    for e in s.all("M4"):
-        print(f"  {describe(s, e)}")
-    print("\nGuidance")
-    for g in s.all_guidance():
-        judged = [x["props"] for x in s.graph.outgoing(g.id, ["APPLIED_IN"])]
-        print(f"  -> {g.target} [{g.problem_type} / {g.epistemic_status}] delivered={len(g.delivered)} "
-              f"judged={judged}\n     {g.message[:200]}")
+    print("\nS1 observations (best values first, then failures)")
+    obs = s.all("S1")
+    for o in ranked([o for o in obs if o.kind == "value"])[:a.limit] + [o for o in obs if o.kind == "failed"][:a.limit]:
+        print(f"  {describe(s, o)}  tasks={len(o.prov)}  by {o.data.get('agent')}")
+    titles = {"S2": "S2 experiences (attempts and statements)", "S3": "S3 judgments of the analysis agent",
+              "S4": "S4 consolidated knowledge and procedures", "S5": "S5 guidance"}
+    for sp, title in titles.items():
+        print(f"\n{title}")
+        for n in s.all(sp)[-a.limit * 2:]:
+            extra = f"  delivered to {sorted(s.deliveries(n.id))}" if sp in ("S4", "S5") else ""
+            print(f"  ({n.type}{':' + n.kind if n.kind else ''}) {describe(s, n)[:300]}{extra}")
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(s.export(), fh, indent=1, default=str)

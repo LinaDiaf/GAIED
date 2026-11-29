@@ -16,7 +16,9 @@ Metrics (the specification's list):
   provenance traceability     share of memory references to Flowcept tasks that resolve to a recorded task
   provenance coverage         provenance records received online by the analysis agent / records recorded
   memory retrieval            relevance of what was retrieved (structural criterion), per channel and access mode
-  procedures, interventions   procedures given, applied, effective; guidance delivered, applied, effective (edges)
+  consolidation               facts promoted to S4 (failure boundaries, feature effects), withdrawn, time to the first
+  procedures, interventions   procedures shown, applied, effective; guidance delivered, applied, effective
+                              (assessment judgments)
   knowledge maintenance       statements resting on corrupted results and whether they were flagged, directly or
                               through the graph; verdicts against the true values
   system overhead             campaign duration, LLM calls of the agents and of the analysis agent, analysis time,
@@ -64,21 +66,21 @@ def prf(truth: set, detected: set) -> dict:
 
 
 class Export:
-    """An exported memory (memory.json) with its graph."""
+    """An exported memory (memory.json, design pgmem-v4) with its graph."""
 
     def __init__(self, mem: dict) -> None:
-        self.entries = {e["id"]: e for c in ("M1", "M2", "M3", "M4") for e in mem["entries"].get(c, [])}
+        self.nodes = {n["id"]: n for sp in mem.get("spaces", {}).values() for n in sp}
         self.edges = mem.get("edges", [])
         self.out, self.inc = defaultdict(list), defaultdict(list)
         for e in self.edges:
             self.out[e["source"]].append(e)
             self.inc[e["target"]].append(e)
-        self.guidance = mem.get("guidance", [])
-        self.verification = mem.get("verification") or {}
+        self.deliveries = mem.get("deliveries") or {}
         self.stats = mem.get("analyzer_stats") or {}
 
-    def of(self, category: str, kind: str | None = None) -> list[dict]:
-        return [e for e in self.entries.values() if e["category"] == category and (kind is None or e["kind"] == kind)]
+    def of(self, type_: str, kind: str | None = None) -> list[dict]:
+        return sorted((n for n in self.nodes.values() if n["type"] == type_ and (kind is None or n["kind"] == kind)),
+                      key=lambda n: n["created_at"])
 
     def targets(self, node: str, *types: str) -> list[str]:
         return [e["target"] for e in self.out[node] if e["type"] in types]
@@ -86,22 +88,35 @@ class Export:
     def sources(self, node: str, *types: str) -> list[str]:
         return [e["source"] for e in self.inc[node] if e["type"] in types]
 
-    def diagnoses(self) -> list[dict]:
-        return self.of("M2", "diagnosis")
+    def judgments(self, rule: str | None = None, kind: str | None = None) -> list[dict]:
+        return [j for j in self.of("jdg", kind) if rule is None or j["data"]["rule"] == rule]
 
-    def unreliable(self, m1: dict) -> bool:
-        if m1["data"].get("conditions", {}).get("converged") is False:
-            return True
-        return any(self.entries.get(d, {}).get("data", {}).get("context", {}).get("subject") == m1["id"]
-                   for d in self.sources(m1["id"], "DIAGNOSED_FROM"))
+    def flagged(self) -> set:
+        """Observations the analysis agent judged unreliable or anomalous."""
+        return {t for j in self.judgments() if j["data"]["rule"] in ("unreliable_result", "anomalous_value")
+                for t in self.targets(j["id"], "JUDGES")}
+
+    def unreliable(self, obs: dict) -> bool:
+        return obs["data"].get("conditions", {}).get("converged") is False or obs["id"] in self.flagged()
 
     def keys_of(self, node: str) -> tuple[set, set]:
-        """Molecules and functional groups (motifs) an entry is ABOUT."""
+        """Molecules and functional groups (motifs) a node is ABOUT."""
         about = self.targets(node, "ABOUT")
         return {a[4:] for a in about if a.startswith("ent:")}, {a[5:] for a in about if a.startswith("feat:")}
 
-    def judged(self) -> list[dict]:
-        return [e for e in self.edges if e["type"] == "APPLIED_IN"]
+    def retracted(self, node: str) -> bool:
+        return any(self.nodes.get(j, {}).get("kind") == "retraction" for j in self.sources(node, "JUDGES"))
+
+    def assessments(self, item: str | None = None) -> list[dict]:
+        return [j for j in self.judgments(kind="assessment")
+                if item is None or item in self.targets(j["id"], "JUDGES")]
+
+    def latest_verdicts(self) -> dict[str, dict]:
+        out = {}
+        for j in self.judgments(kind="verdict"):
+            for c in self.targets(j["id"], "JUDGES"):
+                out[c] = j                        # in creation order: the last one wins
+        return out
 
 
 def run_metrics(run_dir: str) -> dict:
@@ -112,7 +127,7 @@ def run_metrics(run_dir: str) -> dict:
     computation_log = [f for f in fault_log if f["fault"] == "computation"]
     faults = [f for f in fault_log if f["fault"] not in ("computation", "switch")]
     mem_path = os.path.join(run_dir, "memory.json")
-    x = Export(json.load(open(mem_path)) if os.path.exists(mem_path) else {"entries": {}})
+    x = Export(json.load(open(mem_path)) if os.path.exists(mem_path) else {})
     events = json.load(open(os.path.join(run_dir, "events.json"))) if os.path.exists(
         os.path.join(run_dir, "events.json")) else []
     m = {k: meta.get(k) for k in ("run_id", "scenario", "condition", "repetition", "status", "llm", "model")}
@@ -166,83 +181,101 @@ def run_metrics(run_dir: str) -> dict:
     })
 
     # ---------------------------------------------------------------- memory (conditions with a memory)
-    refs = [r["task_id"] for e in x.entries.values() for r in e.get("prov_refs", []) if r.get("task_id")]
+    obs = x.of("obs")
+    refs = [r["task_id"] for n in obs for r in n.get("prov", []) if r.get("task_id")]
     m["prov_refs"] = len(refs)
     m["prov_refs_resolved"] = sum(1 for t in refs if t in tasks)
     m["traceability"] = m["prov_refs_resolved"] / len(refs) if refs else None
-    m["memory_entries"] = len(x.entries)
+    for sp, types in (("S1", ("obs",)), ("S2", ("att", "clm")), ("S3", ("jdg",)), ("S4", ("fact", "proc")),
+                      ("S5", ("gd",))):
+        m[f"memory_{sp}"] = sum(len(x.of(t)) for t in types)
+    m["memory_nodes"] = len(x.nodes)
     m["memory_edges"] = len(x.edges)
     m["memory_edges_llm"] = sum(1 for e in x.edges if e["origin"] == "llm")
     m["memory_bytes"] = os.path.getsize(mem_path) if os.path.exists(mem_path) else 0
-    m["analyzer_llm_calls"] = int(float(x.stats.get("llm_calls", 0)))
-    m["analyzer_event_seconds"] = round(float(x.stats.get("event_seconds", 0)), 2)
-    tasks = int(float(x.stats.get("tasks", 0)))       # LLM work of the analysis agent, done after the rules
-    m["analysis_llm_tasks"] = tasks
-    m["goal_checks"] = int(x.stats.get("goal_checks", 0))
-    m["goal_drift_unquoted"] = int(x.stats.get("goal_drift_unquoted", 0))   # reported by the LLM, quote not found
-    m["analysis_task_wait_s"] = round(float(x.stats.get("task_wait_seconds", 0)) / tasks, 1) if tasks else None
+    st = lambda k: float(x.stats.get(k, 0) or 0)  # noqa: E731
+    m["analyzer_llm_calls"] = int(st("llm_calls"))
+    m["analyzer_event_seconds"] = round(st("event_seconds"), 2)
+    n_tasks = int(st("tasks"))                        # LLM work of the analysis agent, done after the rules
+    m["analysis_llm_tasks"] = n_tasks
+    m["goal_checks"] = int(st("goal_checks"))
+    m["goal_drift_unquoted"] = int(st("goal_drift_unquoted"))   # reported by the LLM, quote not found
+    m["analysis_task_wait_s"] = round(st("task_wait_seconds") / n_tasks, 1) if n_tasks else None
     if "provenance_records" in x.stats:   # absent: not measured (no provenance source)
         expected = {r["task_id"] for r in records if r.get("task_id") and is_relevant(r)}
         m["provenance_expected"] = len(expected)
-        m["provenance_received"] = int(float(x.stats["provenance_records"]))
+        m["provenance_received"] = int(st("provenance_records"))
         m["provenance_coverage"] = m["provenance_received"] / len(expected) if expected else None
 
-    judged = x.judged()
-    m["guidance_created"] = len(x.guidance)
-    m["guidance_never_delivered"] = sum(1 for g in x.guidance if not g["delivered"])
-    m["guidance_deliveries"] = sum(len({d["agent"] for d in g["delivered"]}) for g in x.guidance)
+    gs = x.of("gd")
+    assessed = x.assessments()
+    on_gd = [j for j in assessed if any(t.startswith("gd:") for t in x.targets(j["id"], "JUDGES"))]
+    m["guidance_created"] = len(gs)
+    m["guidance_never_delivered"] = sum(1 for g in gs if not x.deliveries.get(g["id"]))
+    m["guidance_deliveries"] = sum(len(x.deliveries.get(g["id"], {})) for g in gs)
     for k in ("applied", "effective"):
-        m[f"guidance_{k}"] = sum(1 for e in judged if e["props"].get(k) is True)
-        m[f"guidance_not_{k}"] = sum(1 for e in judged if e["props"].get(k) is False)
-    procs = x.of("M4")
-    apps = [a for p in procs for g in x.sources(p["id"], "APPLIES") for a in x.out[g] if a["type"] == "APPLIED_IN"]
+        m[f"guidance_{k}"] = sum(1 for j in on_gd if j["data"].get(k) is True)
+        m[f"guidance_not_{k}"] = sum(1 for j in on_gd if j["data"].get(k) is False)
+    procs, facts = x.of("proc"), x.of("fact")
+    on_proc = [j for p in procs for j in x.assessments(p["id"])]
     m.update({"procedures": len(procs), "procedure_motifs": len({p["data"].get("feature") for p in procs}),
-              "procedure_judged": len(apps),
-              "procedure_applied": sum(1 for a in apps if a["props"].get("applied") is True),
-              "procedure_effective": sum(1 for a in apps if a["props"].get("effective") is True),
-              "procedure_not_effective": sum(1 for a in apps if a["props"].get("effective") is False),
-              "procedures_justified": sum(1 for p in procs if x.targets(p["id"], "JUSTIFIED_BY"))})
+              "procedure_shown": sum(len(x.deliveries.get(p["id"], {})) for p in procs),
+              "procedure_judged": len(on_proc),
+              "procedure_applied": sum(1 for j in on_proc if j["data"].get("applied") is True),
+              "procedure_effective": sum(1 for j in on_proc if j["data"].get("effective") is True),
+              "procedure_not_effective": sum(1 for j in on_proc if j["data"].get("effective") is False),
+              "procedures_withdrawn": sum(1 for p in procs if x.retracted(p["id"])),
+              "procedures_justified": sum(1 for p in procs if x.targets(p["id"], "JUSTIFIED_BY")),
+              "facts_failure_boundary": sum(1 for f in facts if f["kind"] == "failure_boundary"),
+              "facts_feature_effect": sum(1 for f in facts if f["kind"] == "feature_effect"),
+              "facts_withdrawn": sum(1 for f in facts if x.retracted(f["id"]))})
+    first = min((f["created_at"] for f in facts), default=None)
+    m["first_consolidation_after_s"] = round(first - meta["started_at"], 1) if first else None
 
     # knowledge maintenance: statements resting on a corrupted result, and whether the analysis agent flagged them
     corrupted = {f["key"] for f in faults if f["fault"] in ("truncated", "offset")}
-    m1_corrupted = {e["id"] for e in x.of("M1") if e["key"] in corrupted}
-    diags = x.diagnoses()
-    flagged, indirect = set(), set()
-    for d in diags:
-        for a in d["data"].get("context", {}).get("affected", []):
-            flagged.add(a["node"])
-            if a["depth"] > 1:
-                indirect.add(a["node"])
-        if d["data"]["rule"] in ("knowledge_on_unreliable_result", "claim_contradicted",
-                                 "claim_contradicted_by_new_result"):
-            flagged.update(x.targets(d["id"], "DIAGNOSED_FROM"))
-    on_corrupted = [e for e in x.of("M3") if set(x.targets(e["id"], "SUPPORTED_BY")) & m1_corrupted]
-    m["statements"] = len(x.of("M3"))
+    obs_corrupted = {o["id"] for o in obs if o["key"] in corrupted}
+    flagged_obs, verdicts = x.flagged(), x.latest_verdicts()
+    claims = x.of("clm")
+    on_corrupted = [c for c in claims if set(x.targets(c["id"], "SUPPORTED_BY")) & obs_corrupted]
+
+    def is_flagged(c: dict) -> bool:
+        judged = [x.nodes.get(j, {}) for j in x.sources(c["id"], "JUDGES")]
+        return (bool(set(x.targets(c["id"], "SUPPORTED_BY")) & flagged_obs)
+                or any(j.get("kind") == "diagnosis" for j in judged)
+                or verdicts.get(c["id"], {}).get("data", {}).get("verdict") == "contradicted")
+    m["statements"] = len(claims)
     m["statements_on_corrupted_results"] = len(on_corrupted)
-    m["statements_on_corrupted_flagged"] = sum(1 for e in on_corrupted if e["id"] in flagged)
-    m["indirectly_flagged"] = len(indirect)
+    m["statements_on_corrupted_flagged"] = sum(1 for c in on_corrupted if is_flagged(c))
+    m["indirectly_flagged"] = sum(1 for j in x.judgments(kind="retraction"))
 
     # ---------------------------------------------------------------- diagnostic accuracy (analysis agent runs)
     if meta["condition"].startswith("full"):
         by_rule = defaultdict(set)
-        for d in diags:
-            by_rule[d["data"]["rule"]].add(d["key"])
-        m1_key = {e["id"]: e["key"] for e in x.of("M1")}
+        obs_key = {o["id"]: o["key"] for o in obs}
+        att_key = {a["id"]: f"{a['author']}|{a['data'].get('iteration')}" for a in x.of("att")}
+        for j in x.judgments():
+            k = j["key"]
+            by_rule[j["data"]["rule"]].add(obs_key.get(k) or att_key.get(k) or k)
         acc = {"redundant_computation": prf({k for k, n in (per_key + invalid).items() if n > 1},
                                             by_rule["redundant_computation"])}
-        fails = Counter(t["_key"] for t in comps if not t["_ok"])
-        acc["repeated_failure"] = prf({k for k, n in fails.items() if n > 1}, by_rule["repeated_failure"])
         names = {smarts: name for name, smarts in chem.FEATURES.items()}
         failing = {t["_key"] for t in comps if not t["_ok"]}
         truth = {f"scf_not_converged|{names[s]}" for s in meta.get("motifs") or []
                  if s in names and sum(1 for k in failing if names[s] in chem.features(k)) >= 2}
         if truth:
             acc["recurring_failure"] = prf(truth, {k for k in by_rule["recurring_failure"] if not k.endswith("|*")})
+            k_needed = int(os.environ.get("PGMEM_PROMOTION_K", "3"))
+            truth_b = {f"scf_not_converged|{names[s]}" for s in meta.get("motifs") or []
+                       if s in names and sum(1 for k in failing if names[s] in chem.features(k)) >= k_needed}
+            acc["failure_boundary"] = prf(truth_b, {f["key"] for f in facts if f["kind"] == "failure_boundary"
+                                                    and not f["key"].endswith("|*")})
         not_converged = {t["_key"] for t in comps if t["_ok"]
                          and as_dict(as_dict(t.get("generated")).get("conditions")).get("converged") is False}
-        acc["invalid_artifact"] = prf(not_converged, {m1_key.get(k, k) for k in by_rule["invalid_artifact"]})
-        revealed = {m1_key[t] for d in diags if d["data"]["rule"].startswith("claim_contradicted")
-                    for t in x.targets(d["id"], "DIAGNOSED_FROM") if t in m1_key}
+        acc["invalid_artifact"] = prf(not_converged, by_rule["unreliable_result"])
+        revealed = set(by_rule["anomalous_value"]) | {
+            obs_key[t] for j in x.judgments(kind="verdict") if j["data"].get("verdict") == "contradicted"
+            for t in x.targets(j["id"], "CONTRADICTED_BY") if t in obs_key}
         acc["corrupted_result"] = prf({k for k in offsets if any(k == kk for kk, _ in values)}, revealed)
         truth_prop = set()
         for ev in events:
@@ -251,18 +284,20 @@ def run_metrics(run_dir: str) -> dict:
                 if any(k in ended and ended[k] < t for k in p.get("keys", [])):
                     truth_prop.add(f"{p['agent']}|{p.get('iteration')}")
         acc["repeated_proposals"] = prf(truth_prop, by_rule["repeated_proposals"])
-        confirmed = [d for d in diags if x.verification.get(d["id"], {}).get("claim", {}).get("form") == "domain_check"]
+        confirmed = x.judgments("confirmed_cause")
         m["confirmed_cause_findings"] = len(confirmed)
-        m["confirmed_cause_correct"] = (sum(1 for d in confirmed if not chem.parses(d["key"])) / len(confirmed)
+        m["confirmed_cause_correct"] = (sum(1 for j in confirmed if not chem.parses(j["key"])) / len(confirmed)
                                         if confirmed else None)
         m["procedure_ineffective_detected"] = bool(by_rule["procedure_no_longer_effective"])
-        # no ground truth for goal drift: read with the sentences the diagnoses quote
+        m["anomalies_flagged"] = len(by_rule["anomalous_value"])
+        # no ground truth for goal drift: read with the sentences the judgments quote
         m["goal_drift_detected"] = len(by_rule["goal_drift"])
         m["moving_away_detected"] = len(by_rule["moving_away_from_goal"])
         for rule, v in acc.items():
             for k in ("truth", "detected", "precision", "recall"):
                 m[f"diag_{rule}_{k}"] = v[k]
-    m.update(adaptation_metrics(meta, comps, proposals, computation_log, diags, x.guidance))
+    diags = [j for j in x.judgments() if j["kind"] in ("diagnosis", "explanation", "retraction")]
+    m.update(adaptation_metrics(meta, comps, proposals, computation_log, diags, gs, x.deliveries))
     m.update(retrieval_metrics(events, x))
     m.update(verification_metrics(x, offsets))
     m["_guidance_by_rule"] = guidance_by_rule(x)
@@ -280,12 +315,12 @@ def _share(items: list, smarts: str) -> float | None:
     return sum(_has(k, smarts) for k in items) / len(items) if items else None
 
 
-FAILURE_RULES = ("repeated_failure", "recurring_failure", "failure_explanation")
+FAILURE_RULES = ("recurring_failure", "failure_explanation")
 INJECTED_CLASS = "scf_not_converged"          # the class of the injected failures (xTB's ordinary message)
 
 
 def adaptation_metrics(meta: dict, comps: list, proposals: list, computation_log: list, diags: list,
-                       gs: list) -> dict:
+                       gs: list, deliveries: dict) -> dict:
     """Scenario with a failing motif that changes: do proposals move away from the failing motif within a phase,
     how fast does the analysis agent notice the change, and is old guidance still given?"""
     motifs = meta.get("motifs")
@@ -311,14 +346,14 @@ def adaptation_metrics(meta: dict, comps: list, proposals: list, computation_log
                                             and lo <= (as_float(t.get("started_at")) or 0) < hi)
     if switch_t is not None:
         after = [d for d in diags if d["created_at"] > switch_t and (
-            d["data"]["rule"] == "procedure_no_longer_effective"
+            d["data"]["rule"] in ("procedure_no_longer_effective", "boundary_withdrawn")
             or d["data"]["rule"] in FAILURE_RULES and INJECTED_CLASS in d["key"] + d["text"])]
         first = min((d["created_at"] for d in after), default=None)
         out["computations_to_detect_change"] = (sum(1 for f in computation_log if switch_t <= f["t"] < first)
                                                 if first else None)
         out["old_failure_guidance_delivered_after_switch"] = sum(
-            1 for g in gs if g["created_at"] < switch_t and g.get("problem_type") == "technical_failure"
-            for d in g["delivered"] if d["t"] > switch_t)
+            1 for g in gs if g["created_at"] < switch_t and g["data"].get("problem_type") == "technical_failure"
+            for t in deliveries.get(g["id"], {}).values() if t > switch_t)
         out["phase2_old_motif_share"] = _share([k for t, k in props if t >= switch_t], motifs[0])
     return out
 
@@ -346,14 +381,18 @@ def retrieval_metrics(events: list, x: Export) -> dict:
     out = {}
     for kind in ("context", "memory_query"):
         evs = [e["payload"] for e in events if e["event"] == kind]
-        ret = [(p, i) for p in evs for c in ("M1", "M2", "M3", "M4") for i in p["entries"].get(c, [])
-               if i in x.entries]
+        ret = [(p, i) for p in evs for ids in p.get("sections", {}).values() for i in ids
+               if i in x.nodes and x.nodes[i]["type"] in ("obs", "clm", "fact", "proc")]
         name = "scheduled" if kind == "context" else "on_demand"
         out[f"retrieved_{name}"] = len(ret)
         out[f"retrieval_precision_{name}"] = (sum(relevant(x, i, p["entities"]) for p, i in ret) / len(ret)
                                               if ret else None)
         for ch in CHANNELS:
             out[f"retrieved_{name}_by_{ch}"] = sum(1 for p in evs for r in p.get("ranks", {}).values() if ch in r)
+    by_node = Counter(e["payload"].get("node") for e in events if e["event"] == "context"
+                      and e["payload"].get("sections"))
+    for node in ("plan", "critique", "update"):
+        out[f"context_{node}"] = by_node.get(node, 0)
     props = [e for e in events if e["event"] == "proposals"]
     queries = [e for e in events if e["event"] == "memory_query"]
     out["memory_queries"] = len(queries)
@@ -367,9 +406,9 @@ def retrieval_metrics(events: list, x: Export) -> dict:
         prior = [e for e in events if e["event"] in ("context", "memory_query") and e["t"] <= p["t"]
                  and e["payload"]["agent"] == p["payload"]["agent"]]
         if prior:
-            last = prior[-1]["payload"]["entries"]
-            shown = {x.entries[i]["key"] for c in ("M1", "M2") for i in last.get(c, []) if i in x.entries
-                     and (c == "M1" or x.entries[i]["kind"] == "failure")}
+            last = prior[-1]["payload"].get("sections", {})
+            shown = {x.nodes[i]["key"] for ids in last.values() for i in ids if i in x.nodes
+                     and x.nodes[i]["type"] == "obs"}
             shown_again += sum(1 for k in p["payload"].get("keys", []) if k in shown)
     out["proposals_of_molecules_just_shown"] = shown_again
     return out
@@ -379,26 +418,27 @@ def verification_metrics(x: Export, offsets: dict) -> dict:
     """Verdicts of the statements, and, with the true values (offsets removed), which verdicts the corrupted results
     changed."""
     from pgmem import verification
-    recs = {k: r for k, r in x.verification.items() if k.startswith("m3:")}
+    recs = x.latest_verdicts()
     if not recs:
         return {}
     good, bad, true = {}, set(), {}
-    for e in x.of("M1"):
-        v = e["data"].get("value")
-        if isinstance(v, (int, float)) and not x.unreliable(e):
-            good.setdefault(e["key"], (v, e["id"]))
-            true.setdefault(e["key"], (v - offsets.get(e["key"], 0.0), e["id"]))
+    for o in x.of("obs", "value"):
+        v = o["data"].get("value")
+        if isinstance(v, (int, float)) and not x.unreliable(o):
+            good.setdefault(o["key"], (v, o["id"]))
+            true.setdefault(o["key"], (v - offsets.get(o["key"], 0.0), o["id"]))
         else:
-            bad.add(e["key"])
+            bad.add(o["key"])
     bad -= set(good)
-    checkable = [r for r in recs.values() if r.get("checkable")]
+    checkable = [j for j in recs.values() if j["data"].get("checkable")]
     out = {"statements_verified": len(recs), "statements_checkable": len(checkable)}
     for v in ("supported", "contradicted", "inconclusive"):
-        out[f"verdict_{v}"] = sum(1 for r in recs.values() if r.get("verdict") == v)
+        out[f"verdict_{v}"] = sum(1 for j in recs.values() if j["data"].get("verdict") == v)
     changed = genuine = 0
-    for r in checkable:
-        now = verification.check(r["claim"], good, bad)["verdict"]
-        with_true = verification.check(r["claim"], true, bad)["verdict"]
+    for j in checkable:
+        form = j["data"]["form"]
+        now = verification.check(form, verification.DictView(good, bad))["verdict"]
+        with_true = verification.check(form, verification.DictView(true, bad))["verdict"]
         changed += now != with_true
         genuine += with_true == "contradicted"
     out["verdicts_changed_by_corrupted_results"] = changed
@@ -407,18 +447,18 @@ def verification_metrics(x: Export, offsets: dict) -> dict:
 
 
 def guidance_by_rule(x: Export) -> dict:
-    """Guidance outcomes by what it applies: the rule of its diagnosis, or "procedure"."""
+    """Guidance outcomes by what it applies: the rule of its judgment, or the kind of consolidated node."""
     out = defaultdict(Counter)
-    for g in x.guidance:
-        applies = x.targets(g["id"], "APPLIES")
-        rule = next((x.entries[i]["data"]["rule"] for i in applies if i.startswith("m2:") and i in x.entries),
-                    "procedure" if any(i.startswith("m4:") for i in applies) else "other")
-        c, judged = out[rule], [e for e in x.out[g["id"]] if e["type"] == "APPLIED_IN"]
+    for g in x.of("gd"):
+        applies = [x.nodes[i] for i in x.targets(g["id"], "APPLIES") if i in x.nodes]
+        rule = next((n["data"]["rule"] for n in applies if n["type"] == "jdg"),
+                    next((n["type"] for n in applies), "other"))
+        c, judged = out[rule], x.assessments(g["id"])
         c["created"] += 1
-        c["delivered"] += len({d["agent"] for d in g["delivered"]})
+        c["delivered"] += len(x.deliveries.get(g["id"], {}))
         for k in ("applied", "effective"):
-            c[k] += sum(1 for e in judged if e["props"].get(k) is True)
-            c[f"not_{k}"] += sum(1 for e in judged if e["props"].get(k) is False)
+            c[k] += sum(1 for j in judged if j["data"].get(k) is True)
+            c[f"not_{k}"] += sum(1 for j in judged if j["data"].get(k) is False)
     return {k: dict(v) for k, v in out.items()}
 
 
@@ -459,6 +499,8 @@ MEMORY_COLUMNS = [
     ("not effective", "guidance_not_effective"),
     ("procedures (motifs)", ("procedures", "procedure_motifs")), ("procedure effective / not", (
         "procedure_effective", "procedure_not_effective")),
+    ("facts: boundaries / effects / withdrawn", ("facts_failure_boundary", "facts_feature_effect", "facts_withdrawn")),
+    ("first consolidation (s)", "first_consolidation_after_s"),
 ]
 RETRIEVAL_COLUMNS = [
     ("precision scheduled", "retrieval_precision_scheduled"), ("precision on demand", "retrieval_precision_on_demand"),

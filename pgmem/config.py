@@ -30,8 +30,9 @@ def _list(name: str, default: tuple, allowed: tuple) -> tuple:
 
 @dataclass
 class Config:
-    # off: no shared memory (original GAIED); basic: results shared between agents and the per-entity lock;
-    # structured: the graph memory written and read by the agents; full: structured + the analysis agent's guidance
+    # off: no shared memory (original GAIED); basic: observations shared between agents and the per-entity lock;
+    # structured: the five-space memory written and read by the agents (S1, S2); full: structured + the analysis
+    # agent, which judges (S3), consolidates (S4) and guides (S5)
     mode: str = "off"
     namespace: str = "default"
     redis_host: str = "localhost"
@@ -49,6 +50,12 @@ class Config:
     analyzer_llm: bool = True               # False: the analysis agent runs its deterministic rules only
     analysis_depth: int = 3                 # how far the analysis agent follows what rests on a node
     analysis_sources: tuple = SOURCES       # memory events and Flowcept provenance
+    routing: bool = True                    # each node reads the spaces it needs (False: every node reads all)
+    consolidation: bool = True              # the analysis agent promotes generalizations to S4 (ablation: False)
+    promotion_k: int = 3                    # independent results needed to promote a generalization to S4
+    anomaly_z: float = 3.5                  # modified z-score of an anomalous value (Iglewicz and Hoaglin)
+    anomaly_window: int = 200               # recent reliable values the anomaly test compares with
+    anomaly_min: int = 8                    # values needed before any value is called anomalous
     provenance_source: str = "auto"         # auto | stream | jsonl | none
     jsonl_glob: str = "output/flowcept_buffer_*.jsonl"
 
@@ -86,6 +93,12 @@ class Config:
             analyzer_llm=_bool("PGMEM_ANALYZER_LLM", True),
             analysis_depth=int(os.environ.get("PGMEM_ANALYSIS_DEPTH", "3")),
             analysis_sources=_list("PGMEM_ANALYSIS_SOURCES", SOURCES, SOURCES),
+            routing=_bool("PGMEM_ROUTING", True),
+            consolidation=_bool("PGMEM_CONSOLIDATION", True),
+            promotion_k=int(os.environ.get("PGMEM_PROMOTION_K", "3")),
+            anomaly_z=float(os.environ.get("PGMEM_ANOMALY_Z", "3.5")),
+            anomaly_window=int(os.environ.get("PGMEM_ANOMALY_WINDOW", "200")),
+            anomaly_min=int(os.environ.get("PGMEM_ANOMALY_MIN", "8")),
             provenance_source=os.environ.get("PGMEM_PROVENANCE", "auto"),
             jsonl_glob=os.environ.get("PGMEM_JSONL_GLOB", "output/flowcept_buffer_*.jsonl"),
         )

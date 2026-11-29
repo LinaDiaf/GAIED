@@ -1,36 +1,41 @@
 """
-Independent analysis agent: reads Flowcept provenance and the memory graph, detects problems, writes its findings
-(M2 diagnoses, M4 procedures, verdicts, edges) and sends guidance to the scientific agents. It reads and writes the
-graph directly, rule by rule; it never rewrites an entry.
+Independent analysis agent: an online consumer of the observations (S1), the agents' experiences (S2) and Flowcept's
+provenance stream. It writes the three spaces it owns and only those: judgments (S3), consolidated knowledge (S4) and
+guidance (S5). It subscribes to the topics of S1 and S2 only, so it never reacts to what it writes itself.
 
-Separate process, never on the agents' critical path:
-    python -m pgmem.analyzer                      online: memory events + Flowcept provenance, until stopped
+    python -m pgmem.analyzer                      online, until stopped
     python -m pgmem.analyzer --post [--out DIR]   post-execution report of the campaign and of the memory
 
-Rules, by event (deterministic first; the LLM only to interpret: put a statement in a checkable form, propose an
-explanation, draft a procedure, advise a change of direction, read a plan against the goal; the campaign goal kept in the memory starts the
-prompts of explanations, procedures and advice, so that they serve it):
-  result     redundant computation; data quality, and the impact analysis of an unreliable result (what rests on
-             it, through IMPACT edges, up to PGMEM_ANALYSIS_DEPTH); verdicts of the statements in its scope
-  failure    repeated failure of an entity (cause confirmed when the domain has a deterministic check for it);
-             recurring failures of one class on entities sharing a feature (graph: failure -> entity -> feature ->
-             other entities -> their failures), with a candidate explanation, a procedure for that class and feature,
-             and the procedure applied when it already exists
-  knowledge  a statement resting on an unreliable result; its verdict, and what rests on it when it is contradicted
-  proposals  proposals of entities the team already measured or saw fail
-  attempt    whether the guidance an agent received was applied and effective (APPLIED_IN edges); a procedure that
-             worked before and no longer does; results moving away from the campaign goal over three iterations;
-             goal drift: the LLM reads the plan and conclusions against the goal, its finding is kept only when the
-             sentence it quotes is in the agent's text (then the goal is recalled to that agent); two iterations
-             without improvement
-  provenance redundant computations, LLM calls without tool calls, tasks in error (Flowcept records)
+Four functions, in this order of priority:
 
-Processing: the rules run as soon as an event arrives; the LLM's interpretation (explanations, procedures, claim
-forms, advice) goes to a queue of its own, served only when no memory event is waiting, so that a slow or rate-limited
-LLM never delays the deterministic findings and guidance. Events and tasks are acknowledged once processed (Redis
-consumer groups) and recorded as done; one whose processing fails (e.g. LLM unavailable) stays pending and is
-retried. A Flowcept record is processed once per
-task id; the records received online are counted, so a loss on Flowcept's channel is visible in the evaluation.
+  monitor       deterministic rules on each event, with O(1) state per event (indexes and counters in Redis, a
+                bounded window of recent values, a bounded window of provenance records):
+                  S1 value     data quality (the domain's conditions); anomalous value (modified z-score against the
+                               recent reliable values); redundant computation (S1 merges and Flowcept tasks)
+                  S1 failure   confirmed cause (the domain's deterministic check); recurring failures of one class on
+                               entities that share a feature (failure and success counts per feature)
+                  S2 attempt   proposals of what was already known (inefficient exploration); results moving away
+                               from the goal over three iterations
+                  S2 claim     a statement citing an unreliable observation
+                  provenance   redundant computations, LLM calls and task errors (telemetry)
+  judge         verdicts on statements (the LLM gives the form, code decides: pgmem/verification.py), re-checked
+                only for the statements a new result can change; assessments of the guidance and procedures an agent
+                received, on its next attempt; goal drift (the LLM reads the plan against the goal, kept only with a
+                verbatim quote)
+  consolidate   promotion to S4 of the generalizations that passed a code-verified rule, with k = PGMEM_PROMOTION_K
+                independent results: a failure boundary (k entities with the feature failed with the class, more
+                failures than successes) and a feature effect (a supported statement with k results per group);
+                retraction when later results stop supporting them; a procedure drafted (LLM) for each boundary
+  prescribe     guidance (S5) only where an agent can act on it, each with a machine-checkable expectation:
+                avoid a feature that fails, reassess a statement resting on an unreliable result or contradicted by
+                the results, return to the campaign goal; and every agent is told when consolidated knowledge is
+                withdrawn or a procedure stopped working
+
+The LLM is used only to interpret (claim forms, candidate explanations, procedure drafts, the goal check). Its work
+goes to a queue of its own, deduplicated by key and served only when no event is waiting, so that the deterministic
+findings are never delayed: its cost grows with the number of distinct patterns, statements and attempts, not with
+the number of events. Events are acknowledged once processed (Redis consumer groups, idempotent handlers); a failed
+one stays pending and is retried.
 """
 from __future__ import annotations
 
@@ -39,6 +44,7 @@ import json
 import logging
 import os
 import socket
+import statistics
 import time
 from collections import Counter
 
@@ -47,18 +53,21 @@ import redis
 from . import verification
 from .config import Config
 from .domain import DOMAIN
-from .goal import quoted_in, ranked, score
-from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTION, AnalysisLLM
+from .goal import quoted_in, score
+from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, AnalysisLLM
 from .provenance import ProvenanceIndex, as_dict, entity_of, is_computation, make_source
-from .retrieval import describe, procedure_history, unreliable
-from .schema import Entry, Guidance, diagnosis, entity_node, feature_node, procedure
-from .store import MemoryStore
+from .retrieval import active, attempt_outcome, flag_of, record as track_record, retracted
+from .schema import ANALYST, Node, entity_node, fact, guidance, judgment, procedure
+from .store import MemoryStore, normalize
 
 log = logging.getLogger("pgmem.analyzer")
-ME = "analysis-agent"
+ME = ANALYST
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
+EARLY_WARNING = 2         # distinct failures of a class on a feature before the agents are warned (S3, S5)
+MAD_SCALE = 0.6745        # modified z-score: 0.6745 (x - median) / MAD (Iglewicz and Hoaglin, 1993)
 
-def _intent(a: Entry) -> str:
+
+def _intent(a: Node) -> str:
     """What an agent wrote of its aims in an iteration: its plan and conclusions."""
     return f"{a.data.get('plan_excerpt', '')}\n{a.data.get('conclusion_excerpt', '')}"
 
@@ -79,19 +88,27 @@ class Analyzer:
         self.llm = llm if (llm is not None or not cfg.analyzer_llm) else AnalysisLLM()
         self.source = source
         self.index: ProvenanceIndex = source.index if source is not None else ProvenanceIndex()
-        self.stream, self.group = store._k("events"), cfg.analyzer_group
-        self.tasks = store._k("analyzer", "tasks")      # interpretation work for the LLM, done after the rules
+        self.view = verification.StoreView(store)
+        self.inputs = {store.topic("S1"): self._on_s1, store.topic("S2"): self._on_s2}
+        self.tasks = store._k("analyzer", "tasks")
+        self.group = cfg.analyzer_group
         self.consumer = consumer or f"{socket.gethostname()}-{os.getpid()}"
         self.stats_key = store._k("analyzer", "stats")
-        self.count_provenance = True           # records received during the run (provenance coverage)
-        if source is not None:                 # 0 until records arrive: "none received" differs from "not measured"
+        self.count_provenance = True
+        if source is not None:
             store.r.hsetnx(self.stats_key, "provenance_records", 0)
-        for stream in (self.stream, self.tasks):
+        for stream in list(self.inputs) + [self.tasks]:
             try:
                 store.r.xgroup_create(stream, self.group, id="0", mkstream=True)
             except redis.exceptions.ResponseError as exc:
                 if "BUSYGROUP" not in str(exc):
                     raise
+
+    def _k(self, *parts: str) -> str:
+        return self.s._k("analyzer", *parts)
+
+    def _stat(self, name: str, inc: float = 1) -> None:
+        self.s.r.hincrbyfloat(self.stats_key, name, inc)
 
     # ================================================================== main loop
     def _read(self, stream: str, count: int, block_ms: int | None, retry_idle_ms: int) -> list:
@@ -104,24 +121,26 @@ class Analyzer:
         return msgs
 
     def step(self, block_ms: int = 1000, retry_idle_ms: int = 30000) -> int:
-        """Process what is available, deterministic work first: pending (failed) and new memory events, new
-        provenance records; then, only when none came, one task of the LLM queue. Returns the number of items
-        processed."""
-        n = sum(self._handle(self.stream, i, f, self._on_event)
-                for i, f in self._read(self.stream, 50, block_ms, retry_idle_ms))
+        """Process what is available, deterministic work first: S1 events (observations change what the other
+        rules see), then S2 events, then new provenance records; one task of the LLM queue only when none came."""
+        n = 0
+        for stream, handler in self.inputs.items():
+            n += sum(self._handle(stream, i, f, handler) for i, f in self._read(stream, 50, None, retry_idle_ms))
         if self.source is not None:
             for rec in self.source.poll():
                 self._on_provenance(rec)
                 if self.count_provenance:
-                    self.s.r.hincrby(self.stats_key, "provenance_records", 1)
+                    self._stat("provenance_records")
                 n += 1
         if n == 0:
             n += sum(self._handle(self.tasks, i, f, self._on_task)
                      for i, f in self._read(self.tasks, 1, None, retry_idle_ms))
+        if n == 0 and block_ms:
+            time.sleep(block_ms / 1000)
         return n
 
     def _handle(self, stream: str, msg_id: str, fields: dict, handler) -> bool:
-        done = self.s._k("analyzer", "done", stream.rsplit(":", 1)[-1])
+        done = self._k("done", stream.rsplit(":", 2)[-2])
         if self.s.r.sismember(done, msg_id):
             self.s.r.xack(stream, self.group, msg_id)
             return False
@@ -129,560 +148,570 @@ class Analyzer:
         try:
             handler(fields.get("event", ""), json.loads(fields.get("payload") or "{}"))
         except Exception as exc:  # noqa: BLE001 - kept pending, retried later: no analysis work is lost
-            log.warning("%s %s left pending (%s: %s)", stream.rsplit(":", 1)[-1], msg_id, type(exc).__name__, exc)
+            log.warning("%s %s left pending (%s: %s)", stream.rsplit(":", 2)[-2], msg_id, type(exc).__name__, exc)
             return False
         finally:   # overhead of the analysis agent, kept for the evaluation
-            self.s.r.hincrbyfloat(self.stats_key, "event_seconds", time.time() - t0)
+            self._stat("event_seconds", time.time() - t0)
         self.s.r.sadd(done, msg_id)
         self.s.r.xack(stream, self.group, msg_id)
         return True
 
-    # ================================================================== the LLM queue
-    def _defer(self, task: str, **payload) -> None:
-        """Interpretation by the LLM, done when no memory event is waiting: the deterministic findings and guidance
-        are never delayed behind it."""
-        self.s.r.xadd(self.tasks, {"event": task, "payload": json.dumps({**payload, "queued_at": time.time()})})
-
-    def _on_task(self, task: str, p: dict) -> None:
-        {"explain": self._task_explain, "draft": self._task_draft, "verify": self._task_verify,
-         "advise": self._task_advise, "goal_check": self._task_goal_check}[task](p)
-        self.s.r.hincrbyfloat(self.stats_key, "task_wait_seconds", time.time() - p["queued_at"])
-        self.s.r.hincrby(self.stats_key, "tasks", 1)
-
-    def run_forever(self, idle_s: float = 0.5) -> None:
+    def run_forever(self) -> None:
         log.info("analysis agent started (namespace %s, consumer %s)", self.s.ns, self.consumer)
         while True:
-            if not self.step():
-                time.sleep(idle_s)
+            self.step()
 
-    def _on_event(self, event: str, p: dict) -> None:
-        """Rules on memory events, and the judgement of guidance (kept in every configuration: it is how the
-        interventions are measured). Without the "memory" source (ablation) only the judgement runs."""
-        rules = "memory" in self.cfg.analysis_sources
-        handlers = {"result": [self._on_result], "failure": [self._on_failure], "knowledge": [self._on_knowledge],
-                    "proposals": [self._on_proposals], "attempt": [self._on_attempt]}
-        if event == "attempt":
-            self._judge_guidance(p)
-        for handler in handlers.get(event, []) if rules else []:
-            handler(p)
+    def _on_s1(self, event: str, p: dict) -> None:
+        o = self.s.get(p.get("node", ""))
+        if o is None or "memory" not in self.cfg.analysis_sources:
+            return
+        if event == "obs:merged":
+            self._redundancy(o)
+        elif o.kind == "value":
+            self._on_value(o)
+        else:
+            self._on_failure(o)
 
-    # ================================================================== findings, guidance, investigation
+    def _on_s2(self, event: str, p: dict) -> None:
+        n = self.s.get(p.get("node", ""))
+        if n is None:
+            return
+        if n.type == "att":
+            self._assess(n)                      # kept in every configuration: it is how guidance is measured
+            if "memory" in self.cfg.analysis_sources:
+                self._on_attempt(n)
+        elif n.type == "clm" and "memory" in self.cfg.analysis_sources:
+            self._on_claim(n)
+
+    # ================================================================== writing S3, S4, S5
     def _fired(self, rule: str, key: str) -> str | None:
-        return self.s.r.hget(self.s._k("analyzer", "fired"), f"{rule}|{key}")
+        return self.s.r.hget(self._k("fired"), f"{rule}|{key}")
 
-    def _diagnose(self, rule: str, key: str, text: str, problem_type: str, status: str, based_on: list[str],
-                  prov_refs: list[dict] | None = None, context: dict | None = None,
-                  about: str | None = None) -> tuple[str, bool]:
-        """The diagnosis of a problem, linked to what it is based on (DIAGNOSED_FROM). One diagnosis per rule and
-        key: a later occurrence adds the new evidence to it. Returns (id, new)."""
-        did = self._fired(rule, key)
-        new = did is None
-        if new:
-            did, _ = self.s.add(diagnosis(rule, key, text, problem_type, status, ME, context, prov_refs,
-                                          self.cfg.campaign_id))
-            self.s.r.hset(self.s._k("analyzer", "fired"), f"{rule}|{key}", did)
-            if about is None and DOMAIN.valid(key) and self.s.exists(entity_node(key)):
-                about = entity_node(key)         # a diagnosis keyed by an entity is about it
-            if about:
-                self.s.link(did, about, "ABOUT", ME)
-        for node in dict.fromkeys(based_on):
-            if self.s.exists(node):
-                self.s.link(did, node, "DIAGNOSED_FROM", ME)
-        return did, new
+    def _judge(self, kind: str, rule: str, key: str, text: str, status: str, problem_type: str | None = None,
+               judges: list[str] = (), based_on: list[str] = (), about: str | None = None,
+               data: dict | None = None, prov: list[dict] | None = None, once: bool = True) -> tuple[str, bool]:
+        """A judgment (S3), written once per rule and key: it JUDGES what it is about and is BASED_ON its
+        evidence, all of which existed before it. Returns (id, new)."""
+        if once and (jid := self._fired(rule, key)):
+            return jid, False
+        j = judgment(kind, rule, key, text, status, problem_type, data, prov, self.cfg.campaign_id)
+        self.s.add(j, {"rule": rule})
+        if once:
+            self.s.r.hset(self._k("fired"), f"{rule}|{key}", j.id)
+        for t in dict.fromkeys(judges):
+            if self.s.exists(t):
+                self.s.link(j.id, t, "JUDGES", ME)
+        for t in dict.fromkeys(based_on):
+            if self.s.exists(t) and t not in judges:
+                self.s.link(j.id, t, "BASED_ON", ME)
+        if about and self.s.exists(about):
+            self.s.link(j.id, about, "ABOUT", ME)
+        return j.id, True
 
-    def _guide(self, message: str, problem_type: str | None, status: str, applies: list[str], target: str = "*",
+    def _guide(self, message: str, problem_type: str, status: str, applies: list[str], target: str = "*",
                check: dict | None = None) -> str | None:
-        """Guidance to an agent (or "*"), linked to the diagnoses and procedures it applies (APPLIES)."""
+        """Guidance (S5) to an agent (or "*"), linked to what it applies."""
         if not self.cfg.guidance:
             return None
-        gid = self.s.add_guidance(Guidance(message, problem_type, status, target, check or {}))
-        for node in applies:
-            if node.startswith(("m2:", "m4:")):
-                self.s.link(gid, node, "APPLIES", ME)
+        g = guidance(message, problem_type, status, target, check or {}, self.cfg.campaign_id)
+        gid = self.s.add_guidance(g)
+        for t in dict.fromkeys(applies):
+            if self.s.exists(t):
+                self.s.link(gid, t, "APPLIES", ME)
         return gid
 
+    def _retract(self, node: Node, rule: str, text: str, based_on: list[str]) -> str | None:
+        """Withdraw a fact or a procedure (S4): a retraction judgment JUDGES it; the node itself is not changed."""
+        if retracted(self.s, node.id) is not None:
+            return None
+        jid, _ = self._judge("retraction", rule, node.id, text, "observation", "scientific_contradiction"
+                             if node.type == "fact" else "workflow", judges=[node.id], based_on=based_on)
+        for e in self.g.incoming(node.id, ["DERIVED_FROM"]):           # procedures resting on a withdrawn fact
+            p = self.s.get(e["source"])
+            if p is not None:
+                self._retract(p, rule, f"The procedure \"{p.text}\" rests on a withdrawn fact: {node.text}", [jid])
+        return jid
+
+    def _defer(self, task: str, key: str, **payload) -> None:
+        """Interpretation by the LLM, done when no event is waiting; one task per key."""
+        if self.llm is None or not self.s.r.sadd(self._k("queued"), f"{task}|{key}"):
+            return
+        self.s.r.xadd(self.tasks, {"event": task, "payload": json.dumps({**payload, "key": key,
+                                                                          "queued_at": time.time()})})
+
+    def _on_task(self, task: str, p: dict) -> None:
+        {"explain": self._task_explain, "draft": self._task_draft, "extract": self._task_extract,
+         "goal_check": self._task_goal_check}[task](p)
+        self._stat("task_wait_seconds", time.time() - p["queued_at"])
+        self._stat("tasks")
+
     def _llm_json(self, system: str, user: str, with_goal: bool = True) -> dict:
-        """An LLM answer as JSON; an exception leaves the event or task pending. The campaign goal starts the prompt
-        of interpretations that must serve it (not of the extraction of a claim's form)."""
         if self.llm is None:
             return {}
-        self.s.r.hincrby(self.stats_key, "llm_calls", 1)
+        self._stat("llm_calls")
         goal = self.s.goal_text() if with_goal else ""
         return self.llm.ask_json(system, f"{goal}\n\n{user}" if goal else user)
 
-    def investigate(self, node: str, depth: int = 2, limit: int = 20) -> str:
-        """A bounded subgraph around a node, as text for the LLM: each node reached, the relation and direction of
-        the last edge of its path, and its description."""
-        lines = [f"{node}: {self._label(node)}"]
-        for r in self.g.traverse(node, "both", None, depth, limit):
-            e = r.path[-1]
-            arrow = f"--{e['type']}-->" if e["target"] == r.node else f"<--{e['type']}--"
-            lines.append(f"{'  ' * r.depth}{arrow} {r.node}: {self._label(r.node)}"
-                         + (" (proposed by an LLM)" if e["origin"] == "llm" else ""))
-        return "\n".join(lines)
-
-    def _label(self, node: str) -> str:
-        if node.startswith(("ent:", "feat:")):
-            return node.split(":", 1)[1]
-        if node.startswith("g:"):
-            g = self.s.get_guidance(node)
-            return f"guidance: {g.message[:160]}" if g else node
-        e = self.s.get(node)
-        return describe(self.s, e)[:240] if e else node
-
     def _impact(self, node: str) -> list[dict]:
-        """What rests on a node (the impact analysis): each dependent entry or guidance, how far, through which
-        relations."""
+        """What rests on a node (impact analysis), through IMPACT edges, up to PGMEM_ANALYSIS_DEPTH."""
         return [{"node": r.node, "depth": r.depth, "via": [e["type"] for e in r.path]}
                 for r in self.g.dependents(node, self.cfg.analysis_depth)]
 
-    def _impact_text(self, impact: list[dict]) -> str:
-        items = [d for d in impact if d["node"].startswith(("m3:", "m4:"))][:4]
-        return "; ".join(f"{'directly' if d['depth'] == 1 else 'indirectly'}: {self._label(d['node'])[:140]}"
-                         for d in items)
+    # ================================================================== monitor: S1 values
+    def _window(self) -> list[float]:
+        return [float(x) for x in self.s.r.lrange(self._k("window"), 0, -1)]
 
-    # ================================================================== results
-    def _on_result(self, p: dict) -> None:
-        m1 = self.s.get(p["entry"])
-        if m1 is None:
-            return
-        key = m1.key
-        # redundant computations: the same entity computed more than once (memory and provenance); one computation
-        # appears in Flowcept as a tool_call and a parsl_task: count the parsl_task records, as the memory does
-        computed = {r["task_id"] for e in self.s.by_key("M1", key) for r in e.prov_refs if r.get("task_id")}
-        camp = {r.get("campaign_id") for r in m1.prov_refs}
-        computed |= {r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
-                     and r.get("campaign_id") in camp and DOMAIN.canonical(entity_of(r) or "") == key}
-        if len(computed) > 1:
-            results = [e.id for e in self.s.by_key("M1", key)]
-            did, new = self._diagnose("redundant_computation", key, f"{key} was computed {len(computed)} times",
-                                      "workflow", "observation", results, [{"task_id": t} for t in sorted(computed)])
-            if new:
-                self._guide(f"{key} has already been computed ({m1.text}); do not compute it again.", "workflow",
-                            "observation", [did], check={"avoid_keys": [key]})
-        issues = DOMAIN.data_quality_issues(m1.data.get("value"), m1.data.get("conditions", {}))
+    def _anomaly(self, v: float) -> str | None:
+        """A value far from the recent reliable values (modified z-score on the median and the MAD)."""
+        w = self._window()
+        if len(w) < self.cfg.anomaly_min:
+            return None
+        med = statistics.median(w)
+        mad = statistics.median(abs(x - med) for x in w)
+        if mad == 0:
+            return None
+        z = MAD_SCALE * (v - med) / mad
+        if abs(z) < self.cfg.anomaly_z:
+            return None
+        return (f"value {v:.4g} {DOMAIN.unit} is far from the {len(w)} recent reliable values (median {med:.4g}, "
+                f"modified z-score {z:.1f}); it needs confirmation").replace("  ", " ")
+
+    def _on_value(self, o: Node) -> None:
+        self._redundancy(o)
+        issues = DOMAIN.data_quality_issues(o.data.get("value"), o.data.get("conditions", {}))
         if issues:
-            self._data_quality(m1, issues)
-        if self.cfg.structured:
-            self._reverify(m1)
+            self._flag(o, "; ".join(issues), "unreliable_result", "observation")
+            return
+        why = self._anomaly(float(o.data["value"]))
+        if why:
+            self._flag(o, why, "anomalous_value", "hypothesis")
+            return
+        if not self.view.admit(o.key, float(o.data["value"]), o.id):
+            return                                # not the first reliable value of this entity
+        self.s.r.lpush(self._k("window"), o.data["value"])
+        self.s.r.ltrim(self._k("window"), 0, self.cfg.anomaly_window - 1)
+        for f in DOMAIN.features(o.key):
+            self.s.r.sadd(self._k("ok", f), o.key)
+        self._recheck(o.key, o.id)
+        self._boundaries_after_success(o)
 
-    def _data_quality(self, m1: Entry, issues: list[str]) -> None:
-        impact = self._impact(m1.id)
+    def _flag(self, o: Node, reason: str, rule: str, status: str) -> None:
+        """An observation that should not be built on: judged (S3) and left out of verdicts and consolidation; the
+        authors of what rests on it are asked to reassess it."""
         downstream = [{"task_id": d["task_id"], "activity_id": d.get("activity_id")}
-                      for r in m1.prov_refs if r.get("task_id") for d in self.index.downstream(r["task_id"])]
-        rests = [d for d in impact if d["node"].startswith(("m3:", "m4:"))]
-        text = f"Result {m1.text} is unreliable: {'; '.join(issues)}"
-        if rests:
-            text += f"; {len(rests)} statement(s) or procedure(s) rest on it"
-        did, new = self._diagnose("invalid_artifact", m1.id, text, "data_quality", "observation", [m1.id],
-                                  m1.prov_refs, {"subject": m1.id, "issues": issues, "affected": impact,
-                                                 "downstream_tasks": downstream},
-                                  entity_node(m1.key) if self.s.exists(entity_node(m1.key)) else None)
-        if new:
-            msg = f"The result {m1.text} is unreliable ({'; '.join(issues)}). Do not build conclusions on it"
-            if rests:
-                msg += "; reassess what rests on it: " + self._impact_text(impact)
-            self._guide(msg + ".", "data_quality", "observation", [did])
-
-    def _reverify(self, m1: Entry) -> None:
-        """A new result: the verdicts of the statements in its scope may change."""
-        good, bad = verification.results(self.s)
-        for kid, rec in self.s.all_verifications().items():
-            if not kid.startswith("m3:") or not verification.in_scope(rec.get("claim", {}), m1.key):
-                continue
-            res = verification.check(rec["claim"], good, bad)
-            prev = verification.record(self.s, kid, rec["claim"], res, f"new result {m1.id}")
-            k = self.s.get(kid)
-            if res["verdict"] == "contradicted" and prev != "contradicted" and k is not None:
-                self._report_contradiction(k, res, "claim_contradicted_by_new_result", f"{kid}|{m1.id}", "*",
-                                           f"The new result {m1.text} contradicts the statement \"{k.text}\"",
-                                           [m1.id])
-
-    # ================================================================== failures
-    def _on_failure(self, p: dict) -> None:
-        f = self.s.get(p["entry"])
-        if f is None:
-            return
-        key, fclass, spelling = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
-        same = [e for e in self.s.by_key("M2", key) if e.kind == "failure"]
-        if len(same) > 1:                        # the same entity failed again
-            confirmed = DOMAIN.confirm_cause(fclass, spelling)      # the reason, when the domain can check it
-            did, new = self._diagnose("repeated_failure", key, f"{key} failed {len(same)} times ({fclass})"
-                                      + (f"; {confirmed}" if confirmed else ""), "technical_failure",
-                                      "explanation" if confirmed else "observation", [e.id for e in same],
-                                      [r for e in same for r in e.prov_refs])
-            if confirmed and new:                # a cause confirmed by a deterministic check
-                verification.record(self.s, did, {"form": "domain_check", "entity": spelling},
-                                    {"verdict": "supported", "reason": confirmed,
-                                     "checkable": True, "evidence": [e.id for e in same]}, "domain check")
-            if new:
-                self._guide(f"{key} has failed {len(same)} times ({fclass})."
-                            + (f" {confirmed[0].upper() + confirmed[1:]} (confirmed)." if confirmed else "")
-                            + " Do not propose it again.", "technical_failure",
-                            "explanation" if confirmed else "observation", [did], check={"avoid_keys": [key]})
-        feat, failures = self._pattern(f)
-        if failures:
-            self._recurring(fclass, feat, failures)
-        proc = next(iter(self.s.by_key("M4", f"{fclass}|{feat or '*'}")), None)
-        if proc is not None and proc.created_at < f.created_at and self.s.r.sadd(
-                self.s._k("analyzer", "applied"), f"{proc.id}|{f.author}"):
-            self._guide(f"Procedure for {fclass} failures" + (f" of {DOMAIN.with_feature(feat)}" if feat else "")
-                        + f": {proc.data['actions']} (expected: {proc.data['expected_outcome']}; limits: "
-                        f"{proc.data['limitations']})", "technical_failure", "observation", [proc.id], f.author,
-                        {"failure_class": fclass, "feature": feat})
-
-    def _pattern(self, f: Entry) -> tuple[str | None, list[Entry]]:
-        """Recurring failures of f's class: on entities sharing one of f's features (through the graph), or else on
-        any entities. The feature chosen is the one that most often fails among the entities computed with it."""
-        fclass = f.data["failure_class"]
-
-        def failing(node: str) -> list[Entry]:
-            out = [self.s.get(e["source"]) for e in self.g.incoming(node, ["ABOUT"])]
-            return [e for e in out if e is not None and e.kind == "failure" and e.data["failure_class"] == fclass]
-        best = None
-        for m in sorted(DOMAIN.features(f.key) if DOMAIN.valid(f.key) else ()):
-            nodes = [e["source"] for e in self.g.incoming(feature_node(m), ["HAS_FEATURE"])]
-            fails = [x for n in nodes for x in failing(n)]
-            n_fail = len({x.key for x in fails})
-            n_ok = sum(1 for n in nodes if any(r.data.get("value") is not None and unreliable(self.s, r) is None
-                                               for r in self.s.by_key("M1", n[4:])))
-            score = (n_fail / (n_fail + n_ok), n_fail)
-            if n_fail >= 2 and (best is None or score > best[0]):
-                best = (score, m, fails)
-        if best:
-            return best[1], best[2]
-        fails = [e for e in self.s.all("M2") if e.kind == "failure" and e.data["failure_class"] == fclass]
-        return None, fails if len({e.key for e in fails}) >= 2 else []
-
-    def _recurring(self, fclass: str, feat: str | None, failures: list[Entry]) -> None:
-        """The pattern is diagnosed and announced at once (deterministic); its explanation and its procedure are
-        left to the LLM queue."""
-        key, keys = f"{fclass}|{feat or '*'}", sorted({e.key for e in failures})
-        what = DOMAIN.with_feature(feat) if feat else f"different {DOMAIN.entities}"
-        about = self.s.feature(feat) if feat else None
-        task = {"key": key, "failure_class": fclass, "feature": feat, "failures": [e.id for e in failures]}
-        if self._fired("recurring_failure", key):
-            self._diagnose("recurring_failure", key, "", "technical_failure", "observation", task["failures"])
-            if self.cfg.structured and not self.s.by_key("M4", key) and self.s.r.sadd(
-                    self.s._k("analyzer", "drafting"), key):       # the earlier draft was unusable: once more
-                self._defer("draft", **task)
-            return
-        did, _ = self._diagnose("recurring_failure", key, f"{len(keys)} {what} failed with {fclass}: "
-                                + ", ".join(keys[:8]), "technical_failure", "observation", task["failures"],
-                                [r for e in failures for r in e.prov_refs][:20], {"failure_class": fclass,
-                                                                                  "feature": feat}, about)
-        self._guide(f"Computations of {what} fail repeatedly with {fclass} ({', '.join(keys[:5])}). Avoid proposing "
-                    + (f"{DOMAIN.with_feature(feat)}." if feat else f"similar {DOMAIN.entities}."),
-                    "technical_failure", "observation", [did],
-                    check={"failure_class": fclass, "feature": feat, "avoid_keys": keys})
-        self._defer("explain", diagnosis=did, **task)
-        if self.cfg.structured and self.s.r.sadd(self.s._k("analyzer", "drafting"), key):
-            self._defer("draft", **task)
-
-    def _task_explain(self, p: dict) -> None:
-        """A candidate explanation of a failure pattern (EXPLAINS edges of origin "llm")."""
-        failures = [e for e in (self.s.get(i) for i in p["failures"]) if e is not None]
-        feat, fclass = p["feature"], p["failure_class"]
-        context = self.investigate(feature_node(feat), 2, 20) if feat else ""
-        expl = self._llm_json(EXPLAIN_FAILURES, f"Error class: {fclass}\nShared {DOMAIN.feature}: {feat or 'none'}\n" + "\n".join(
-            f"{e.key}: {e.data['error'][:200]}" for e in failures[:10]) + (f"\nGraph context:\n{context}"
-                                                                            if context else ""))
-        if not expl.get("explanation"):
-            return
-        what = DOMAIN.with_feature(feat) if feat else f"different {DOMAIN.entities}"
-        eid, new = self._diagnose("failure_explanation", p["key"], f"Proposed explanation of the {fclass} failures of "
-                                  f"{what}: {_as_text(expl['explanation'])}", "technical_failure", "explanation",
-                                  [p["diagnosis"]], about=self.s.feature(feat) if feat else None)
-        for e in failures:
-            self.s.link(eid, e.id, "EXPLAINS", ME, "llm")
-        if new and expl.get("advice"):
-            self._guide(_as_text(expl["advice"]), "technical_failure", "hypothesis", [eid])
-
-    def _task_draft(self, p: dict) -> None:
-        failures = [e for e in (self.s.get(i) for i in p["failures"]) if e is not None]
-        draft = self._draft_procedure(p["failure_class"], p["feature"], failures)
-        self.s.r.srem(self.s._k("analyzer", "drafting"), p["key"])       # an unusable draft may be asked again
-        self._store_procedure(p["key"], p["failure_class"], p["feature"], failures, draft)
-
-    def _draft_procedure(self, fclass: str, feat: str | None, failures: list[Entry]) -> dict:
-        """LLM draft of a procedure, given the failures and the team's knowledge about the feature (from the
-        graph)."""
-        if not self.cfg.structured:
-            return {}
-        know = [self.s.get(e["source"]) for e in self.g.incoming(feature_node(feat), ["ABOUT"])] if feat else []
-        know = [k for k in know if k is not None and k.category == "M3"][:10]
-        return self._llm_json(DRAFT_PROCEDURE, f"Failure class: {fclass}\nShared {DOMAIN.feature}: {feat or 'none'}"
-                              + "\nFailures:\n"
-                              + "\n".join(f"- [{e.id}] {e.text}: {e.data['error'][:200]}" for e in failures[:10])
-                              + f"\nKnowledge about the {DOMAIN.feature}:\n"
-                              + ("\n".join(f"- [{k.id}] {describe(self.s, k)}" for k in know) or "- none"))
-
-    def _store_procedure(self, key: str, fclass: str, feat: str | None, failures: list[Entry], d: dict) -> None:
-        if not d.get("actions") or self.s.by_key("M4", key):
-            return
-        f = {k: _as_text(d.get(k, "")) for k in ("text", "trigger", "preconditions", "actions", "expected_outcome",
-                                                  "limitations")}
-        pid, _ = self.s.add(procedure(f["text"] or f"Procedure for {key}", f["trigger"], f["preconditions"],
-                                      f["actions"], f["expected_outcome"], f["limitations"], ME, key, fclass, feat,
-                                      [r for e in failures for r in e.prov_refs][:20], self.cfg.campaign_id))
-        if feat:
-            self.s.link(pid, self.s.feature(feat), "ABOUT", ME)
-        for e in failures:
-            self.s.link(pid, e.id, "DERIVED_FROM", ME)
-        justified = d.get("justified_by") if isinstance(d.get("justified_by"), list) else []
-        for kid in justified:                    # proposed by the LLM, among the statements it was shown
-            if isinstance(kid, str) and kid.startswith("m3:") and self.s.exists(kid):
-                self.s.link(pid, kid, "JUSTIFIED_BY", ME, "llm")
-
-    # ================================================================== knowledge
-    def _on_knowledge(self, p: dict) -> None:
-        good, bad = verification.results(self.s)
-        for kid in p.get("entries", []):
-            k = self.s.get(kid)
-            if k is None:
-                continue
-            for edge in self.g.outgoing(kid, ["SUPPORTED_BY"]):     # a statement resting on an unreliable result
-                m1 = self.s.get(edge["target"])
-                why = unreliable(self.s, m1) if m1 is not None and m1.category == "M1" else None
-                if why:
-                    did, new = self._diagnose("knowledge_on_unreliable_result", f"{kid}|{m1.id}",
-                                              f"The statement \"{k.text}\" rests on an unreliable result ({m1.text}: "
-                                              f"{why})", "data_quality", "observation", [kid, m1.id], m1.prov_refs)
-                    if new:
-                        self._guide(f"Your statement \"{k.text}\" rests on an unreliable result ({m1.text}); "
-                                    "reassess it.", "data_quality", "observation", [did], k.author)
-            if self.cfg.structured and not self.s.get_verification(kid):
-                if verification.could_be_checked(k.text):
-                    self._defer("verify", entry=kid)    # the LLM puts it in a checkable form, later
-                else:                                   # names no entity, number or feature: fits no form
-                    claim = {"form": "none"}
-                    verification.record(self.s, kid, claim, verification.check(claim, good, bad), "new statement")
-
-    def _task_verify(self, p: dict) -> None:
-        k = self.s.get(p["entry"])
-        if k is None or self.s.get_verification(k.id):
-            return
-        measured = ", ".join(sorted({e.key for e in self.s.all("M1")}))[:3000]
-        claim = verification.normalize(self._llm_json(verification.extraction_prompt(),
-                                                      f"Statement: {k.text}\nMeasured {DOMAIN.entities}: {measured}", with_goal=False))
-        good, bad = verification.results(self.s)              # the results as they are now
-        res = verification.check(claim, good, bad)
-        verification.record(self.s, k.id, claim, res, "new statement")
-        if res["verdict"] == "contradicted":
-            self._report_contradiction(k, res, "claim_contradicted", k.id, k.author,
-                                       f"Your statement \"{k.text}\" is contradicted by the team's results")
-
-    def _report_contradiction(self, k: Entry, res: dict, rule: str, key: str, target: str, lead: str,
-                              extra: list[str] | None = None) -> None:
-        impact = self._impact(k.id)
-        did, new = self._diagnose(rule, key, f"{lead}: {res['reason']}", "scientific_contradiction", "observation",
-                                  [k.id] + (extra or []) + res["evidence"], context={"subject": k.id,
-                                                                                    "affected": impact})
+                      for r in o.prov if r.get("task_id") for d in self.index.downstream(r["task_id"])]
+        impact = self._impact(o.id)
+        jid, new = self._judge("diagnosis", rule, o.id, f"Result {o.text} is not reliable: {reason}", status,
+                               "data_quality", judges=[o.id], based_on=[o.id], about=entity_node(o.key),
+                               data={"reason": reason, "affected": impact, "downstream_tasks": downstream},
+                               prov=o.prov)
         if not new:
             return
-        self._guide(f"{lead} ({res['reason']}). Treat it as not established; revise or test it.",
-                    "scientific_contradiction", "observation", [did], target)
-        procs = [d["node"] for d in impact if d["node"].startswith("m4:")]
-        if procs:
-            self._guide(f"The statement \"{k.text}\" is contradicted, and procedures rest on it: "
-                        f"{self._impact_text(impact)}. Apply them with caution.", "scientific_contradiction",
-                        "observation", [did] + procs)
+        self.s.r.hset(self._k("flagged"), o.id, jid)
+        if self.view.withdraw(o.key, o.id):      # it had been counted: verdicts that used it may change
+            for f in DOMAIN.features(o.key):
+                self.s.r.srem(self._k("ok", f), o.key)
+            self._recheck(o.key, jid)
+        claims = [self.s.get(d["node"]) for d in impact if d["node"].startswith("clm:")]
+        for author in sorted({c.author for c in claims if c is not None}):
+            if not self.s.r.sadd(self._k("reassess"), f"{author}|{o.id}"):
+                continue                         # this author was already asked about this result
+            mine = [c for c in claims if c is not None and c.author == author]
+            self._guide(f"The result {o.text} is not reliable ({reason}). Reassess your statement(s) resting on it: "
+                        + "; ".join(f"\"{c.text[:120]}\"" for c in mine[:3]) + ".", "data_quality", status, [jid],
+                        author, {"reassess_obs": [o.id]})
 
-    # ================================================================== proposals and attempts
-    def _on_proposals(self, p: dict) -> None:
-        """Proposals of what the team already measured or saw fail (as known when the proposals were made)."""
-        agent, known, failed = p.get("agent", ""), list(p.get("known", [])), list(p.get("failed", []))
-        if not (known or failed):
+    def _redundancy(self, o: Node) -> None:
+        """The same entity computed more than once (memory merges and Flowcept tasks of the campaign)."""
+        tasks = {r["task_id"] for x in self.s.by_key("S1", o.key) for r in x.prov if r.get("task_id")}
+        tasks |= set(self.s.r.smembers(self._k("prov_tasks", o.key)))
+        if len(tasks) > 1:
+            self._judge("diagnosis", "redundant_computation", o.key, f"{o.key} was computed {len(tasks)} times",
+                        "observation", "workflow", judges=[o.id], about=entity_node(o.key),
+                        prov=[{"task_id": t} for t in sorted(tasks)])
+
+    # ================================================================== monitor: S1 failures
+    def _on_failure(self, o: Node) -> None:
+        self._redundancy(o)
+        fclass, key = o.data["failure_class"], o.key
+        cause = DOMAIN.confirm_cause(fclass, o.data.get("spelling") or key)
+        if cause:                                 # a deterministic check confirms the cause
+            self._judge("explanation", "confirmed_cause", key, f"{key} fails with {fclass}: {cause} (confirmed)",
+                        "explanation", "technical_failure", judges=[o.id], based_on=[o.id],
+                        data={"explanation": cause, "deterministic": True})
+        feats = sorted(DOMAIN.features(key)) if DOMAIN.valid(key) else []
+        for f in feats or ["*"]:                  # "*": entities without any feature (e.g. not well-formed)
+            self.s.r.sadd(self._k("fail", f, fclass), key)
+        best = None
+        for f in feats:
+            n_fail, n_ok = self.s.r.scard(self._k("fail", f, fclass)), self.s.r.scard(self._k("ok", f))
+            rank = (n_fail / (n_fail + n_ok), n_fail)
+            if n_fail >= EARLY_WARNING and n_fail > n_ok and (best is None or rank > best[0]):
+                best = (rank, f)
+        feat = best[1] if best else None
+        if feat is None and self.s.r.scard(self._k("fail", "*", fclass)) < EARLY_WARNING:
             return
-        based = [e.id for k in known + failed for e in self.s.by_key("M1", k) + self.s.by_key("M2", k)
-                 if e.category == "M1" or e.kind == "failure"][:20]
-        did, new = self._diagnose("repeated_proposals", f"{agent}|{p.get('iteration')}",
-                                  f"{agent} proposed {len(known)} already measured and {len(failed)} already failed "
-                                  f"{DOMAIN.entity}(s): {', '.join((known + failed)[:8])}", "workflow", "observation", based)
-        if new:
-            seen = [f"already measured: {', '.join(dict.fromkeys(known))}"] if known else []
-            seen += [f"already seen to fail: {', '.join(dict.fromkeys(failed))}"] if failed else []
-            self._guide(f"You proposed {DOMAIN.entities} the team knows ({'; '.join(seen)}). Check the team's results "
-                        f"before proposing.", "workflow", "observation", [did], agent, {"avoid_keys": known + failed})
+        self._pattern(fclass, feat)
 
-    def _judge_guidance(self, p: dict) -> None:
-        """Was the guidance delivered to this agent applied in its next proposals (none of the entities or feature it
-        warns against), and effective in their outcome (no recomputation of those entities, no new failure of the
-        class it is about)? Judged once per guidance and agent, on the first attempt whose proposals came after the
-        delivery; recorded as an APPLIED_IN edge."""
-        a = self.s.get(p.get("entry", ""))
-        if a is None or not a.data.get("proposed") or a.data.get("proposed_at") is None:
-            return                               # no proposals in this iteration: nothing to judge yet
-        agent, keys = a.author, set(a.data["proposed"])
-        part = [self.s.get(e["source"]) for e in self.g.incoming(a.id, ["PART_OF"])]
-        part = [e for e in part if e is not None and e.created_at >= a.data["proposed_at"]]   # outcome of the proposals
-        for g in self.s.all_guidance():
-            first = min((d["t"] for d in g.delivered if d["agent"] == agent), default=None)
-            if first is None or first > a.data["proposed_at"] or any(
-                    e["props"].get("agent") == agent for e in self.g.outgoing(g.id, ["APPLIED_IN"])):
-                continue
-            if g.check.get("goal_drift"):
-                continue                         # judged when the LLM has read this attempt (_task_goal_check)
-            avoid, fclass, feat = set(g.check.get("avoid_keys", [])), g.check.get("failure_class"), g.check.get("feature")
-            if fclass is not None and fclass == DOMAIN.invalid_class:   # well-formed entities: the behaviour asked
-                applied, effective = all(DOMAIN.valid(k) for k in keys), None     # is itself the outcome
+    def _failures(self, fclass: str, feat: str | None) -> list[Node]:
+        keys = self.s.r.smembers(self._k("fail", feat or "*", fclass))
+        return [o for k in sorted(keys) for o in self.s.by_key("S1", k) if o.kind == "failed"
+                and o.data["failure_class"] == fclass]
+
+    def _pattern(self, fclass: str, feat: str | None) -> None:
+        """Recurring failures of a class on entities with a feature (or on any entities): warned at once, explained
+        by the LLM later, consolidated into a failure boundary when they reach k entities."""
+        key = f"{fclass}|{feat or '*'}"
+        fails = self._failures(fclass, feat)
+        keys = sorted({o.key for o in fails})
+        what = DOMAIN.with_feature(feat) if feat else f"different {DOMAIN.entities}"
+        about = self.s.feature(feat) if feat else None
+        did, new = self._judge("diagnosis", "recurring_failure", key, f"{len(keys)} {what} failed with {fclass}: "
+                               + ", ".join(keys[:8]), "observation", "technical_failure", judges=[o.id for o in fails],
+                               about=about, data={"failure_class": fclass, "feature": feat},
+                               prov=[r for o in fails for r in o.prov][:20])
+        if new:
+            if fclass == DOMAIN.invalid_class:
+                msg, check = (f"Several proposed {DOMAIN.entities} are not well-formed ({fclass}: "
+                              f"{', '.join(keys[:5])}). Check the {DOMAIN.notation} of every proposal."),\
+                    {"failure_class": fclass, "valid_entities": True}
             else:
-                carries = feat is not None and any(feat in DOMAIN.features(k) for k in keys)
-                applied = (not avoid & keys and not carries) if (avoid or feat) else None
-                effective = None
-                if applied and (avoid or fclass):
-                    recomputed = [e for e in part if e.category == "M1" and e.key in avoid]
-                    # the expected outcome is no new failure of the class, whatever the entity: a procedure for
-                    # one feature that no longer prevents the class (the failing feature changed) is not effective
-                    refailed = [e for e in part if e.kind == "failure" and e.data["failure_class"] == fclass]
-                    effective = not recomputed and not refailed
-            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=agent, applied=applied, effective=effective)
-            if effective is False:
-                for edge in self.g.outgoing(g.id, ["APPLIES"]):
-                    if edge["target"].startswith("m4:"):
-                        self._procedure_outcome(edge["target"], a, g.id)
+                msg = (f"Computations of {what} fail repeatedly with {fclass} ({', '.join(keys[:5])}). Avoid proposing "
+                       + (f"{DOMAIN.with_feature(feat)}." if feat else f"{DOMAIN.entities} like these."))
+                check = {"failure_class": fclass, "feature": feat, "avoid_keys": keys}
+            self._guide(msg, "technical_failure", "observation", [did], check=check)
+            self._defer("explain", key, diagnosis=did, failure_class=fclass, feature=feat)
+        if self.cfg.consolidation and len(keys) >= self.cfg.promotion_k:
+            self._promote_boundary(key, fclass, feat, fails, did)
 
-    def _procedure_outcome(self, pid: str, a: Entry, gid: str) -> None:
-        """A procedure that worked before and did not this time: a diagnosis, guidance to every agent, and the
-        statements that justify it named for reassessment."""
-        apps = [x for e in self.g.incoming(pid, ["APPLIES"]) for x in self.g.outgoing(e["source"], ["APPLIED_IN"])]
-        if not any(x["props"].get("effective") is True for x in apps):
+    # ================================================================== consolidate: failure boundaries
+    def _promote_boundary(self, key: str, fclass: str, feat: str | None, fails: list[Node], did: str) -> None:
+        if self.s.r.hget(self._k("boundary"), key):
             return
-        proc = self.s.get(pid)
-        did, new = self._diagnose("procedure_no_longer_effective", f"{pid}|{a.id}",
-                                  f"The procedure \"{proc.text}\" worked before but not in its last application "
-                                  f"({procedure_history(self.s, pid)})", "workflow", "observation", [pid, a.id, gid])
-        if new:
-            just = [self.s.get(e["target"]) for e in self.g.outgoing(pid, ["JUSTIFIED_BY"])]
-            self._guide(f"The procedure \"{proc.text}\" did not have its expected effect in its last application "
-                        "although it worked before: it may be outdated."
-                        + "".join(f" The statement it rests on may need reassessment: \"{k.text}\"." for k in just
-                                  if k is not None), "workflow", "observation", [did, pid])
+        keys = sorted({o.key for o in fails})
+        n_ok = self.s.r.scard(self._k("ok", feat)) if feat else 0
+        what = DOMAIN.with_feature(feat) if feat else f"{DOMAIN.entities} of several kinds"
+        f = fact("failure_boundary", key, f"Computations of {what} fail with {fclass}",
+                 {"failure_class": fclass, "feature": feat, "entities": keys, "failed": len(keys), "succeeded": n_ok,
+                  "support": f"{len(keys)} {DOMAIN.entities} failed, {n_ok} succeeded"}, self.cfg.campaign_id)
+        self.s.add(f, {"rule": "failure_boundary"})
+        self.s.r.hset(self._k("boundary"), key, f.id)
+        for t in [did] + [o.id for o in fails][:20]:
+            self.s.link(f.id, t, "PROMOTED_FROM", ME)
+        if feat:
+            self.s.link(f.id, self.s.feature(feat), "ABOUT", ME)
+        self._defer("draft", key, fact=f.id, failure_class=fclass, feature=feat)
 
-    def _on_attempt(self, p: dict) -> None:
-        """Results moving away from the goal (now) and the reading of the plan against the goal (LLM, later); two
-        consecutive iterations without improving the agent's best result: diagnosed now, advice from the LLM later."""
-        agent = p.get("agent", "")
-        if (a := self.s.get(p.get("entry", ""))) is not None:
-            away = self._moving_away(a)
-            if self.llm is not None and _intent(a).strip():
-                self._defer("goal_check", attempt=a.id, moving_away=away)
-        mine = sorted((e for e in self.s.by_key("M2", agent) if e.kind == "attempt"), key=lambda e: e.created_at)
-        last = mine[-2:]
-        if len(last) < 2 or any(e.data.get("improved") is not False for e in last) or self._fired(
-                "no_improvement", f"{agent}|{last[-1].id}"):
+    def _boundaries_after_success(self, o: Node) -> None:
+        """A boundary no longer holds when the entities with its feature succeed at least as often as they fail."""
+        for feat in DOMAIN.features(o.key):
+            for key, fid in self.s.r.hgetall(self._k("boundary")).items():
+                fclass, f = key.split("|", 1)
+                if f != feat:
+                    continue
+                b = self.s.get(fid)
+                n_fail, n_ok = self.s.r.scard(self._k("fail", feat, fclass)), self.s.r.scard(self._k("ok", feat))
+                if b is None or not active(self.s, b) or n_ok < n_fail:
+                    continue
+                jid = self._retract(b, "boundary_withdrawn", f"{b.text}: no longer supported ({n_fail} failed, "
+                                    f"{n_ok} succeeded since)", [o.id])
+                if jid:
+                    self._guide(f"Established knowledge withdrawn: \"{b.text}\" no longer holds ({n_ok} "
+                                f"{DOMAIN.with_feature(feat)} succeeded). Do not avoid them for this reason.",
+                                "technical_failure", "observation", [jid])
+
+    # ================================================================== judge: statements
+    def _on_claim(self, c: Node) -> None:
+        cited = [self.s.get(e["target"]) for e in self.g.outgoing(c.id, ["SUPPORTED_BY"])]
+        for o in cited:
+            why = flag_of(self.s, o) if o is not None else None
+            if why:
+                jid, new = self._judge("diagnosis", "claim_on_unreliable_result", f"{c.id}|{o.id}",
+                                       f"The statement \"{c.text[:160]}\" rests on an unreliable result ({o.text}: "
+                                       f"{why})", "observation", "data_quality", judges=[c.id], based_on=[o.id])
+                if new and self.s.r.sadd(self._k("reassess"), f"{c.author}|{o.id}"):
+                    self._guide(f"Your statement \"{c.text[:160]}\" rests on an unreliable result ({o.text}: {why}); "
+                                "reassess it.", "data_quality", "observation", [jid], c.author,
+                                {"reassess_obs": [o.id]})
+        if not self.cfg.structured:
             return
-        did, _ = self._diagnose("no_improvement", f"{agent}|{last[-1].id}",
-                                f"{agent}: two consecutive iterations without improvement", "workflow",
-                                "observation", [e.id for e in last])
-        self._defer("advise", agent=agent, diagnosis=did, attempts=[e.id for e in last])
+        if verification.could_be_checked(c.text):
+            self._defer("extract", c.id, claim=c.id)    # the LLM puts it in a checkable form, later
+        else:                                           # names no entity, number or feature: fits no form
+            res = verification.check({"form": "none"}, self.view)
+            verification.record(self.s, c, {"form": "none"}, res, "new statement", self.cfg.campaign_id)
 
-    def _goal(self) -> str:
-        return self.s.goal() or self.cfg.goal
+    def _task_extract(self, p: dict) -> None:
+        c = self.s.get(p["claim"])
+        if c is None or verification.latest_verdict(self.s, c.id) is not None:
+            return
+        measured = ", ".join(sorted(self.s.r.hkeys(self._k("value"))))[:3000]
+        form = verification.normalize(self._llm_json(verification.extraction_prompt(),
+                                                     f"Statement: {c.text}\nMeasured {DOMAIN.entities}: {measured}",
+                                                     with_goal=False))
+        for e in verification.entities_in_scope(form):
+            self.s.r.sadd(self._k("scope", e), c.id)
+        self._verdict(c, form, "new statement")
 
-    def _score(self, a: Entry) -> float | None:
-        """How close an iteration's own new results are to the goal: the mean of their scores (None without any)."""
-        part = [self.s.get(e["source"]) for e in self.g.incoming(a.id, ["PART_OF"])]
-        scores = [score(e.data["value"]) for e in ranked([e for e in part if e is not None and e.category == "M1"])]
-        return sum(scores) / len(scores) if scores else None
+    def _recheck(self, entity: str, trigger: str) -> None:
+        """A value admitted or withdrawn: re-check only the statements whose verdict it can change."""
+        for cid in self.s.r.sunion(self._k("scope", entity), self._k("scope", "*")):
+            c, v = self.s.get(cid), verification.latest_verdict(self.s, cid)
+            if c is not None and v is not None:
+                self._verdict(c, v.data["form"], f"result {trigger}")
 
-    def _moving_away(self, a: Entry) -> str | None:
-        """Results moving away from the goal: each of the agent's last TREND_ITERATIONS iterations with results
-        scored worse than the one before. An observation on the numbers alone; whether the agent stopped pursuing
-        the goal or pursues it with a wrong idea is for the reading of its plan. Returns the diagnosis id."""
-        mine = sorted((e for e in self.s.by_key("M2", a.author) if e.kind == "attempt" and e.created_at <= a.created_at),
-                      key=lambda e: e.created_at)
-        scored = [(e, s) for e in mine if (s := self._score(e)) is not None][-TREND_ITERATIONS:]
+    def _verdict(self, c: Node, form: dict, trigger: str) -> None:
+        res = verification.check(form, self.view)
+        j, prev = verification.record(self.s, c, form, res, trigger, self.cfg.campaign_id)
+        if j is None:
+            return
+        self._stat("verdicts")
+        if res["verdict"] == "contradicted" and prev != "contradicted":
+            self._guide(f"Your statement \"{c.text[:160]}\" is contradicted by the team's results ({res['reason']}). "
+                        "Treat it as not established; revise or test it.", "scientific_contradiction",
+                        "observation", [j.id], c.author, {"revise_claim": c.id})
+        fid = self.s.r.hget(self._k("promoted"), c.id)
+        if fid and res["verdict"] != "supported":
+            f = self.s.get(fid)
+            if f is not None and self._retract(f, "fact_withdrawn", f"{f.text}: the results no longer support it "
+                                               f"({res['reason']})", [j.id]):
+                self._guide(f"Established knowledge withdrawn: \"{f.text}\" is no longer supported by the results "
+                            f"({res['reason']}).", "scientific_contradiction", "observation", [fid])
+        elif (res["verdict"] == "supported" and form.get("form") == "feature_effect" and self.cfg.consolidation
+              and res["n"] >= self.cfg.promotion_k):
+            self._promote_effect(c, form, res, j)
+
+    # ================================================================== consolidate: feature effects
+    def _promote_effect(self, c: Node, form: dict, res: dict, j: Node) -> None:
+        key = f"{form['feature']}|{form['direction']}"
+        if self.s.r.hget(self._k("effect"), key):
+            return
+        name = form["feature"].replace("_", " ")
+        f = fact("feature_effect", key, f"{DOMAIN.entities.capitalize()} with {name} have a "
+                 f"{'higher' if form['direction'] == 'increases' else 'lower'} {DOMAIN.quantity.replace('_', ' ')}",
+                 {"feature": form["feature"], "direction": form["direction"], "test": res["reason"], "n": res["n"],
+                  "support": f"verified on the results: {res['reason']}; stated by {c.author}"},
+                 self.cfg.campaign_id)
+        self.s.add(f, {"rule": "feature_effect"})
+        self.s.r.hset(self._k("effect"), key, f.id)
+        self.s.r.hset(self._k("promoted"), c.id, f.id)
+        self.s.link(f.id, c.id, "PROMOTED_FROM", ME)
+        self.s.link(f.id, j.id, "PROMOTED_FROM", ME)
+        for oid in res["evidence"]:
+            if self.s.exists(oid):
+                self.s.link(f.id, oid, "SUPPORTED_BY", ME)
+        self.s.link(f.id, self.s.feature(form["feature"]), "ABOUT", ME)
+
+    # ================================================================== monitor and judge: attempts
+    def _on_attempt(self, a: Node) -> None:
+        known, failed = a.data.get("known", []), a.data.get("failed", [])
+        if known or failed:
+            self._judge("diagnosis", "repeated_proposals", a.id, f"{a.author} proposed {len(known)} already computed "
+                        f"and {len(failed)} already failed {DOMAIN.entity}(s): {', '.join((known + failed)[:8])}",
+                        "observation", "workflow", judges=[a.id])
+        away = self._moving_away(a)
+        if self.llm is not None and _intent(a).strip():
+            self._defer("goal_check", a.id, attempt=a.id, moving_away=away)
+
+    def _score(self, a: Node) -> float | None:
+        """How close an iteration's own reliable results are to the goal: the mean of their scores."""
+        vals = attempt_outcome(self.s, a)["values"]
+        return sum(score(v) for v in vals) / len(vals) if vals else None
+
+    def _moving_away(self, a: Node) -> str | None:
+        """Results moving away from the goal: each of the agent's last TREND_ITERATIONS scored iterations worse than
+        the one before. An observation on the numbers alone."""
+        mine = sorted((n for n in self.s.by_key("S2", a.author) if n.type == "att" and n.created_at <= a.created_at),
+                      key=lambda n: n.created_at)[-2 * TREND_ITERATIONS:]
+        scored = [(n, s) for n in mine if (s := self._score(n)) is not None][-TREND_ITERATIONS:]
         if len(scored) < TREND_ITERATIONS or scored[-1][0].id != a.id or any(
                 later >= earlier for (_, earlier), (_, later) in zip(scored, scored[1:])):
             return None
-        did, _ = self._diagnose("moving_away_from_goal", f"{a.author}|{a.id}",
-                                f"{a.author}: the results of its last {TREND_ITERATIONS} iterations moved away from "
-                                f"the campaign goal (scores " + ", ".join(f"{s:.4g}" for _, s in scored) + ")",
-                                "workflow", "observation", [e.id for e, _ in scored])
-        return did
+        jid, _ = self._judge("diagnosis", "moving_away_from_goal", a.id,
+                             f"{a.author}: the results of its last {TREND_ITERATIONS} iterations moved away from the "
+                             "campaign goal (scores " + ", ".join(f"{s:.4g}" for _, s in scored) + ")",
+                             "observation", "workflow", judges=[a.id], based_on=[n.id for n, _ in scored])
+        return jid
+
+    def _assess(self, a: Node) -> None:
+        """Was what this agent received before proposing (guidance, procedures shown) applied in its proposals, and
+        effective in their outcome? Judged once per item and agent, on the first attempt after the delivery."""
+        t, keys = a.data.get("proposed_at"), set(a.data.get("proposed") or [])
+        if t is None or not keys:
+            return
+        outcome = [o for o in self.s.get_many(e["target"] for e in self.g.outgoing(a.id, ["RAN"]))]
+        for item_id in self.s.delivered_before(a.author, t):
+            if not self.s.r.sadd(self._k("assessed"), f"{item_id}|{a.author}"):
+                continue
+            item = self.s.get(item_id)
+            if item is None:
+                continue
+            check = item.data.get("check", {}) if item.type == "gd" else {
+                "failure_class": item.data.get("failure_class"), "feature": item.data.get("feature")}
+            if not check:
+                continue                         # informational: nothing to judge
+            if check.get("goal_drift"):
+                self.s.r.srem(self._k("assessed"), f"{item_id}|{a.author}")    # judged by the goal check
+                continue
+            applied, effective = self._outcome(check, a, keys, outcome)
+            if applied is None and effective is None:
+                continue
+            jid, _ = self._judge("assessment", "assessment", f"{item_id}|{a.author}",
+                                 f"{item.type} {item_id} for {a.author}: applied {applied}, effective {effective}",
+                                 "observation", None, judges=[item_id], based_on=[a.id],
+                                 data={"agent": a.author, "applied": applied, "effective": effective})
+            self._stat("assessments")
+            if effective is False:
+                self._no_longer_effective(item, a, jid)
+
+    def _outcome(self, check: dict, a: Node, keys: set, outcome: list[Node]) -> tuple:
+        if check.get("valid_entities"):
+            return all(DOMAIN.valid(k) for k in keys), None
+        if check.get("reassess_obs") or check.get("revise_claim"):
+            mine = self.s.by_key("S2", f"{a.author}|{a.data.get('iteration')}")
+            bad = set(check.get("reassess_obs") or [])
+            old = self.s.get(check["revise_claim"]) if check.get("revise_claim") else None
+            repeats = any(normalize(c.text) == normalize(old.text) for c in mine) if old else False
+            cites = any(e["target"] in bad for c in mine for e in self.g.outgoing(c.id, ["SUPPORTED_BY"]))
+            return not (repeats or cites), None
+        feat, fclass, avoid = check.get("feature"), check.get("failure_class"), set(check.get("avoid_keys") or [])
+        if not (feat or avoid or fclass):
+            return None, None
+        carries = feat is not None and any(feat in DOMAIN.features(k) for k in keys)
+        applied = not (avoid & keys) and not carries
+        refailed = [o for o in outcome if o.kind == "failed" and o.data["failure_class"] == fclass]
+        recomputed = [o for o in outcome if o.key in avoid]
+        return applied, (not refailed and not recomputed) if applied else None
+
+    def _no_longer_effective(self, item: Node, a: Node, jid: str) -> None:
+        """A procedure (or the boundary guidance behind it) that worked before and did not this time is withdrawn:
+        the failing feature may have changed."""
+        procs = [item] if item.type == "proc" else [
+            p for e in self.g.outgoing(item.id, ["APPLIES"]) if (p := self.s.get(e["target"])) and p.type == "proc"]
+        for p in procs:
+            if track_record(self.s, p.id).get("effective", 0) and self._retract(
+                    p, "procedure_no_longer_effective", f"The procedure \"{p.text}\" worked before but not in the "
+                    f"last iteration of {a.author}: it may be outdated", [jid]):
+                self._guide(f"The procedure \"{p.text}\" no longer has its expected effect: it may be outdated. "
+                            "Watch for failures on other features.", "workflow", "observation", [p.id])
+
+    # ================================================================== LLM tasks
+    def _task_explain(self, p: dict) -> None:
+        """A candidate explanation of a failure pattern: a hypothesis that EXPLAINS the failures (origin llm)."""
+        fails = self._failures(p["failure_class"], p["feature"])[:10]
+        expl = self._llm_json(EXPLAIN_FAILURES, f"Error class: {p['failure_class']}\nShared {DOMAIN.feature}: "
+                              f"{p['feature'] or 'none'}\n" + "\n".join(f"{o.key}: {o.data['error'][:200]}"
+                                                                      for o in fails))
+        if not expl.get("explanation"):
+            return
+        jid, new = self._judge("explanation", "failure_explanation", p["key"], f"Proposed explanation of the "
+                               f"{p['failure_class']} failures: {_as_text(expl['explanation'])}", "hypothesis",
+                               "technical_failure", based_on=[p["diagnosis"]],
+                               data={"explanation": _as_text(expl["explanation"])})
+        if new:
+            for o in fails:
+                self.s.link(jid, o.id, "EXPLAINS", ME, "llm")
+
+    def _task_draft(self, p: dict) -> None:
+        b = self.s.get(p["fact"])
+        if b is None or self.s.by_key("S4", f"proc|{p['key']}") or not active(self.s, b):
+            return
+        fails = self._failures(p["failure_class"], p["feature"])[:10]
+        facts = [f for f in self.s.all("S4", ("fact",)) if f.id != b.id and active(self.s, f)
+                 and (p["feature"] is None or f.data.get("feature") == p["feature"])][:10]
+        d = self._llm_json(DRAFT_PROCEDURE, f"Failure boundary: {b.text}\nFailures:\n"
+                           + "\n".join(f"- {o.text}: {o.data['error'][:200]}" for o in fails)
+                           + "\nEstablished knowledge:\n" + ("\n".join(f"- [{f.id}] {f.text}" for f in facts)
+                                                            or "- none"))
+        if not d.get("actions"):
+            self.s.r.srem(self._k("queued"), f"draft|{p['key']}")        # an unusable draft may be asked again
+            return
+        x = {k: _as_text(d.get(k, "")) for k in ("text", "trigger", "actions", "expected_outcome", "limitations")}
+        proc = procedure(f"proc|{p['key']}", x["text"] or f"Procedure for {b.text}", x["trigger"], x["actions"],
+                         x["expected_outcome"], x["limitations"], p["failure_class"], p["feature"],
+                         self.cfg.campaign_id)
+        self.s.add(proc, {"rule": "procedure"})
+        self.s.link(proc.id, b.id, "DERIVED_FROM", ME)
+        if p["feature"]:
+            self.s.link(proc.id, self.s.feature(p["feature"]), "ABOUT", ME)
+        for fid in d.get("justified_by") if isinstance(d.get("justified_by"), list) else []:
+            if isinstance(fid, str) and fid in {f.id for f in facts}:
+                self.s.link(proc.id, fid, "JUSTIFIED_BY", ME, "llm")
 
     def _task_goal_check(self, p: dict) -> None:
         """The LLM reads an iteration's plan and conclusions against the goal. A drift it reports is kept only when
-        the sentence it quotes is in the agent's own text: then a diagnosis (hypothesis) and the goal recalled to the
-        agent. The same reading judges the goal reminders the agent received before this iteration."""
+        the sentence it quotes is in the agent's own text: then a judgment (hypothesis) and the goal recalled to the
+        agent. The same reading assesses the goal reminders the agent received before this iteration."""
         a = self.s.get(p["attempt"])
         if a is None:
             return
-        goal, text = self._goal(), _intent(a)
+        goal, text = self.s.goal() or self.cfg.goal, _intent(a)
         away = f"\nObservation: {self.s.get(p['moving_away']).text}" if p.get("moving_away") else ""
         ans = self._llm_json(GOAL_CHECK, f"Campaign goal: {goal}{away}\n\nAgent {a.author}, iteration "
                              f"{a.data.get('iteration')}:\n{text}", with_goal=False)
         if not isinstance(ans.get("aligned"), bool):
-            return                               # unusable answer: nothing decided (logged by the LLM client)
+            return
         quote = str(ans.get("quote") or "")
         drift = ans["aligned"] is False and quoted_in(quote, text)
-        self.s.r.hincrby(self.stats_key, "goal_checks", 1)
+        self._stat("goal_checks")
         if ans["aligned"] is False and not drift:
-            self.s.r.hincrby(self.stats_key, "goal_drift_unquoted", 1)    # reported, but not in the agent's text
-        self._judge_goal_reminders(a, drift)
+            self._stat("goal_drift_unquoted")
+        self._assess_goal_reminders(a, drift)
         if not drift:
             return
-        did, new = self._diagnose("goal_drift", f"{a.author}|{a.id}", f"{a.author} may no longer pursue the campaign "
-                                  f"goal: \"{quote}\" ({_as_text(ans.get('reason'))})", "workflow", "hypothesis",
-                                  [a.id] + ([p["moving_away"]] if p.get("moving_away") else []))
-        if new and not any(g.check.get("goal_drift") for g in self.s.pending_guidance(a.author)):
-            self._guide(f"Your plan or conclusions say: \"{quote}\". This may go against the campaign goal: "
-                        f"{goal}. Choose your next {DOMAIN.entities} for that goal.", "workflow", "hypothesis", [did],
+        jid, new = self._judge("diagnosis", "goal_drift", a.id, f"{a.author} may no longer pursue the campaign goal: "
+                               f"\"{quote}\" ({_as_text(ans.get('reason'))})", "hypothesis", "workflow",
+                               judges=[a.id], based_on=[p["moving_away"]] if p.get("moving_away") else [],
+                               data={"quote": quote})
+        if new and not any(g.data["check"].get("goal_drift") for g in self.s.pending_guidance(a.author)):
+            self._guide(f"Your plan or conclusions say: \"{quote}\". This may go against the campaign goal: {goal}. "
+                        f"Choose your next {DOMAIN.entities} for that goal.", "workflow", "hypothesis", [jid],
                         a.author, {"goal_drift": a.id})
 
-    def _judge_goal_reminders(self, a: Entry, drift: bool) -> None:
-        """A goal reminder delivered before this iteration's proposals: applied when the iteration no longer drifts,
-        effective when its results are closer to the goal than those of the iteration that drifted."""
-        if a.data.get("proposed_at") is None:
+    def _assess_goal_reminders(self, a: Node, drift: bool) -> None:
+        t = a.data.get("proposed_at")
+        if t is None:
             return
-        for g in self.s.all_guidance():
-            first = min((d["t"] for d in g.delivered if d["agent"] == a.author), default=None)
-            if not g.check.get("goal_drift") or first is None or first > a.data["proposed_at"] or any(
-                    e["props"].get("agent") == a.author for e in self.g.outgoing(g.id, ["APPLIED_IN"])):
+        for gid in self.s.delivered_before(a.author, t):
+            g = self.s.get(gid)
+            if g is None or g.type != "gd" or not g.data["check"].get("goal_drift") or not self.s.r.sadd(
+                    self._k("assessed"), f"{gid}|{a.author}"):
                 continue
-            before, after = self.s.get(g.check["goal_drift"]), self._score(a)
-            before = self._score(before) if before is not None else None
-            effective = None if drift or before is None or after is None else after > before
-            self.s.link(g.id, a.id, "APPLIED_IN", ME, agent=a.author, applied=not drift, effective=effective)
+            before = self.s.get(g.data["check"]["goal_drift"])
+            s0, s1 = (self._score(before) if before else None), self._score(a)
+            effective = None if drift or s0 is None or s1 is None else s1 > s0
+            self._judge("assessment", "assessment", f"{gid}|{a.author}", f"goal reminder {gid} for {a.author}: "
+                        f"applied {not drift}, effective {effective}", "observation", None, judges=[gid],
+                        based_on=[a.id], data={"agent": a.author, "applied": not drift, "effective": effective})
 
-    def _task_advise(self, p: dict) -> None:
-        last = [e for e in (self.s.get(i) for i in p["attempts"]) if e is not None]
-        best = ranked(self.s.all("M1"))[:5]
-        fails = [e.text for e in self.s.all("M2") if e.kind == "failure"][-5:]
-        know = [describe(self.s, e) for e in self.s.recent("M3", self.cfg.retrieval_limit)]
-        adv = self._llm_json(SUGGEST_DIRECTION, "Recent iterations:\n" + "\n".join(e.text for e in last)
-                             + "\nTeam best results:\n" + "\n".join(e.text for e in best) + "\nFailures:\n"
-                             + "\n".join(fails) + "\nKnowledge:\n" + "\n".join(know))
-        if adv.get("advice"):
-            self._guide(_as_text(adv["advice"]), "workflow", "hypothesis", [p["diagnosis"]], p["agent"])
-
-    # ================================================================== provenance records
+    # ================================================================== monitor: provenance stream
     def _on_provenance(self, rec: dict) -> None:
+        if "provenance" not in self.cfg.analysis_sources:
+            return
         sub = rec.get("subtype")
         if is_computation(rec) and sub == "parsl_task":
             key = DOMAIN.canonical(entity_of(rec) or "")
-            ids = sorted({r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
-                          and r.get("campaign_id") == rec.get("campaign_id")
-                          and DOMAIN.canonical(entity_of(r) or "") == key})
-            if len(ids) > 1:
-                self._diagnose("redundant_computation", key, f"{key} was computed {len(ids)} times", "workflow",
-                               "observation", [e.id for e in self.s.by_key("M1", key)], [{"task_id": t} for t in ids])
-        elif sub == "llm_call":
+            if key and rec.get("task_id"):
+                self.s.r.sadd(self._k("prov_tasks", key), rec["task_id"])
+                if self.s.r.scard(self._k("prov_tasks", key)) > 1:
+                    obs = self.s.by_key("S1", key)
+                    if obs:
+                        self._redundancy(obs[0])
+        elif sub == "llm_call":                   # agent telemetry: calls, latency, calls without tool calls
+            meta = as_dict(rec.get("custom_metadata"))
+            node = meta.get("node") or "unknown"
+            self._stat(f"llm_calls_{node}")
+            if isinstance(meta.get("elapsed_ms"), (int, float)):
+                self._stat(f"llm_ms_{node}", meta["elapsed_ms"])
             if as_dict(rec.get("used")).get("has_tools") and not as_dict(rec.get("generated")).get("tool_calls"):
-                wf = rec.get("workflow_id", "")
-                self._diagnose("llm_without_tool_calls", wf, "An LLM call asked for tool calls returned none (the "
-                               "agent retries)", "workflow", "observation", [],
-                               [{"task_id": rec.get("task_id"), "subtype": "llm_call", "workflow_id": wf}])
-        elif str(rec.get("status", "")) == "ERROR":
-            self._diagnose("task_error", str(rec.get("activity_id")), f"Tasks {rec.get('activity_id')} ended in "
-                           f"ERROR (first error: {str(rec.get('stderr'))[:200]})", "technical_failure",
-                           "observation", [], [{"task_id": rec.get("task_id"), "subtype": sub}])
+                self._stat("llm_without_tool_calls")
+        if str(rec.get("status", "")) == "ERROR":
+            self._stat(f"task_errors_{rec.get('activity_id')}")
 
     # ================================================================== post-execution report
     def post_execution(self) -> dict:
-        """After a run: provenance summary (Flowcept's own analysis functions), findings, procedures with their
-        history, guidance outcomes, strategy, coordination and the size of the memory graph."""
+        """After a run: provenance summary (Flowcept's own analysis functions), the spaces, judgments by rule,
+        consolidated knowledge with its record, guidance outcomes, coordination and telemetry."""
         if self.source is not None:
             for rec in self.source.poll():
                 self._on_provenance(rec)
@@ -695,32 +724,31 @@ class Analyzer:
             report["provenance_errors"] = pa.analyze_errors(records)
         except Exception as exc:  # noqa: BLE001
             report["provenance_summary_error"] = str(exc)
-        # GAIED records each computation as a parsl_task; files written before that fix only have the tool_call
         comps = [r for r in records if is_computation(r) and r.get("subtype") == "parsl_task"] or \
                 [r for r in records if is_computation(r)]
         per_entity = Counter(DOMAIN.canonical(entity_of(r) or "") for r in comps)
         report["computations"] = {"total": len(comps), "distinct_entities": len(per_entity),
                                   "redundant": sum(n - 1 for n in per_entity.values() if n > 1)}
-        report["findings"] = [{"id": e.id, "rule": e.data["rule"], "text": e.text,
-                               "problem_type": e.data["problem_type"], "epistemic_status": e.data["epistemic_status"],
-                               "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"]))}
-                              for e in self.s.all("M2") if e.kind == "diagnosis"]
-        report["procedures"] = [{"id": e.id, "text": e.text, "history": procedure_history(self.s, e.id)}
-                                for e in self.s.all("M4")]
-        judged = [x for g in self.s.all_guidance() for x in self.g.outgoing(g.id, ["APPLIED_IN"])]
-        gs = self.s.all_guidance()
-        report["guidance"] = {"created": len(gs), "delivered": sum(1 for g in gs if g.delivered),
-                              "judged": len(judged),
-                              **{f"{k}_{v}": sum(1 for x in judged if x["props"].get(k) is b)
+        report["spaces"] = {s: self.s.count(s) for s in ("S1", "S2", "S3", "S4", "S5")}
+        js = self.s.all("S3")
+        report["judgments"] = dict(Counter(f"{j.kind}:{j.data['rule']}" for j in js))
+        report["findings"] = [{"id": j.id, "rule": j.data["rule"], "text": j.text, "kind": j.kind,
+                               "problem_type": j.data.get("problem_type"), "status": j.data["epistemic_status"]}
+                              for j in js if j.kind in ("diagnosis", "explanation", "retraction")]
+        report["consolidated"] = [{"id": n.id, "type": n.type, "text": n.text, "active": active(self.s, n),
+                                   "record": track_record(self.s, n.id)} for n in self.s.all("S4")]
+        gs = self.s.all("S5")
+        assessed = [j for j in js if j.kind == "assessment"]
+        report["guidance"] = {"created": len(gs), "delivered": sum(1 for g in gs if self.s.deliveries(g.id)),
+                              "assessed": len(assessed),
+                              **{f"{k}_{v}": sum(1 for j in assessed if j.data.get(k) is b)
                                  for k in ("applied", "effective") for v, b in (("yes", True), ("no", False))}}
-        attempts = [e for e in self.s.all("M2") if e.kind == "attempt"]
-        report["strategy"] = {"attempts": len(attempts), "improving": sum(1 for e in attempts if e.data["improved"])}
-        waits = [json.loads(f.get("payload") or "{}") for _, f in self.s.r.xrange(self.stream)
+        waits = [json.loads(f.get("payload") or "{}") for _, f in self.s.r.xrange(self.s._k("ops"))
                  if f.get("event") == "waited"]
         report["coordination"] = {"waits": len(waits), **{o: sum(1 for w in waits if w.get("outcome") == o)
                                                           for o in ("result", "failure", "computes")}}
-        report["memory"] = {c: self.s.count(c) for c in ("M1", "M2", "M3", "M4")}
         report["edges"] = self.g.count_by_type()
+        report["telemetry"] = {k: v for k, v in self.s.r.hgetall(self.stats_key).items()}
         return report
 
 
@@ -730,12 +758,13 @@ def write_report(report: dict, out_dir: str) -> str:
     with open(path, "w") as fh:
         json.dump(report, fh, indent=1, default=str)
     lines = [f"# Post-execution analysis ({report.get('namespace')})", "",
-             f"- memory: {report.get('memory')}", f"- edges: {report.get('edges')}",
+             f"- spaces: {report.get('spaces')}", f"- edges: {report.get('edges')}",
              f"- computations: {report.get('computations')}", f"- coordination: {report.get('coordination')}",
-             f"- guidance: {report.get('guidance')}", f"- strategy: {report.get('strategy')}", "", "## Findings", ""]
-    lines += [f"- [{f['problem_type']} / {f['epistemic_status']}] {f['text']} (based on {f['based_on']})"
-              for f in report.get("findings", [])]
-    lines += ["", "## Procedures", ""] + [f"- {p['text']}: {p['history']}" for p in report.get("procedures", [])]
+             f"- guidance: {report.get('guidance')}", f"- judgments: {report.get('judgments')}", "", "## Findings", ""]
+    lines += [f"- [{f['kind']} / {f['problem_type']} / {f['status']}] {f['text']}" for f in report.get("findings", [])]
+    lines += ["", "## Consolidated knowledge (S4)", ""] + [
+        f"- {c['type']} {'(active)' if c['active'] else '(withdrawn)'}: {c['text']} {c['record'] or ''}"
+        for c in report.get("consolidated", [])]
     with open(path[:-5] + ".md", "w") as fh:
         fh.write("\n".join(lines) + "\n")
     return path
@@ -768,7 +797,7 @@ def main(argv: list[str] | None = None) -> None:
     if cfg.mode == "off":
         cfg.mode = "full"                        # the analysis agent is only started when it is wanted
     store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace)
-    store.set_goal(cfg.goal)                     # if the agents have not written it yet
+    store.set_goal(cfg.goal)
     campaign = args.campaign or (latest_campaign(args.jsonl or cfg.jsonl_glob) if args.post else None)
     cfg.campaign_id = campaign
     kind = "none" if "provenance" not in cfg.analysis_sources else ("jsonl" if args.post else cfg.provenance_source)
@@ -776,8 +805,8 @@ def main(argv: list[str] | None = None) -> None:
                          online=not args.post)
     an = Analyzer(store, cfg, source=source)
     if args.post:
-        an.count_provenance = False              # reading the whole provenance again is not what was received online
-        while an.step(block_ms=10, retry_idle_ms=0):   # finish pending events and LLM tasks, read the provenance
+        an.count_provenance = False
+        while an.step(block_ms=0, retry_idle_ms=0):
             pass
         print("report:", write_report(an.post_execution(), args.out))
         return

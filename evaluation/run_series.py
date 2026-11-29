@@ -11,7 +11,8 @@ each, one after the other, each in its own memory namespace. Meant to run inside
 For each run, results/eval/<series>/<run id>/ receives: meta.json, campaign.log, analyzer.log, flowcept_settings.yaml,
 faults.json and faults.jsonl (every computation and injected fault: the ground truth), provenance.jsonl (every Flowcept record published
 during the run), memory.json and events.json (the memory at the end), and the post-execution report when the
-analysis agent ran. A run whose meta.json says "ok" is skipped, so an interrupted series can be resumed; a run made
+analysis agent ran. With --warm-start, the experience of an earlier run is replayed into each memory first. A run
+whose meta.json says "ok" is skipped, so an interrupted series can be resumed; a run made
 with another evaluation design (DESIGN in config.py) stops the series instead of being mixed with this one.
 
 Flowcept runs in online mode for every condition (the same settings, so the same overhead), and a recorder keeps
@@ -102,15 +103,20 @@ def git_commit() -> str | None:
 
 
 def drain(store: MemoryStore, timeout_s: float) -> bool:
-    """Wait until the analysis agent has processed every memory event (nothing pending, nothing unread)."""
+    """Wait until the analysis agent has processed every event of the topics it reads (S1, S2) and its LLM queue
+    (nothing pending, nothing unread)."""
     t0 = time.time()
+    streams = [store.topic("S1"), store.topic("S2"), store._k("analyzer", "tasks")]
     while time.time() - t0 < timeout_s:
-        try:
-            groups = store.r.xinfo_groups(store._k("events"))
-        except redis.exceptions.ResponseError:
-            return True
-        g = next((g for g in groups if g["name"] == "analyzer"), None)
-        if g is None or (g["pending"] == 0 and (g.get("lag") in (0, None))):
+        busy = False
+        for stream in streams:
+            try:
+                groups = store.r.xinfo_groups(stream)
+            except redis.exceptions.ResponseError:
+                continue
+            g = next((g for g in groups if g["name"] == "analyzer"), None)
+            busy |= g is not None and (g["pending"] > 0 or g.get("lag") not in (0, None))
+        if not busy:
             return True
         time.sleep(2)
     return False
@@ -131,7 +137,8 @@ def watch_switch(recorder: ProvenanceRecorder, faults_path: str, faults_log: str
             return
 
 
-def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out_root: str) -> dict:
+def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out_root: str,
+            warm_start: str | None = None) -> dict:
     run_id = f"{scenario}__{condition}__r{rep}"
     run_dir = os.path.join(out_root, run_id)
     meta_path = os.path.join(run_dir, "meta.json")
@@ -175,7 +182,8 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
             "model": env.get("LLM_MODEL") or env.get("OLLAMA_MODEL"), "max_iterations": max_iterations,
             "llm_seed": env["LLM_SEED"], "motifs": sc.get("motifs"),
             "embed_model": env.get("PGMEM_EMBED_MODEL", "nomic-embed-text"),
-            "git_commit": git_commit(), "design": DESIGN, "started_at": time.time(), "status": "running"}
+            "git_commit": git_commit(), "design": DESIGN, "warm_start": warm_start, "started_at": time.time(),
+            "status": "running"}
     json.dump(meta, open(meta_path, "w"), indent=1)
     print(f"run {run_id} (namespace {namespace})", flush=True)
 
@@ -188,6 +196,12 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     if cond["analyzer"]:
         analyzer = subprocess.Popen([sys.executable, "-m", "pgmem.analyzer"], cwd=ROOT, env=env,
                                     stdout=open(os.path.join(run_dir, "analyzer.log"), "w"), stderr=subprocess.STDOUT)
+    if warm_start and cond["env"].get("PGMEM_MODE", "off") != "off":
+        # the experience of an earlier campaign, replayed into this memory before the agents start; the analysis
+        # agent judges and consolidates it first (conditions without a memory start empty, as in every run)
+        meta["warm_start_nodes"] = store.import_experience(json.load(open(warm_start)))
+        if analyzer is not None:
+            meta["warm_start_drained"] = drain(store, float(os.environ.get("EVAL_ANALYZER_DRAIN_S", "600")))
     timeout = float(os.environ.get("EVAL_CAMPAIGN_TIMEOUT_S", "5400"))
     try:
         with open(os.path.join(run_dir, "campaign.log"), "w") as log:
@@ -220,9 +234,7 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     with open(os.path.join(run_dir, "memory.json"), "w") as fh:
         json.dump(store.export(), fh, indent=1, default=str)
     with open(os.path.join(run_dir, "events.json"), "w") as fh:
-        json.dump([{"id": i, "event": f.get("event"), "t": float(f.get("t", 0)),
-                    "payload": json.loads(f.get("payload") or "{}")}
-                   for i, f in store.r.xrange(store._k("events"))], fh, indent=1)
+        json.dump(store.events(), fh, indent=1, default=str)
     meta["ended_at"] = time.time()
     json.dump(meta, open(meta_path, "w"), indent=1)
     print(f"  {meta['status']} in {meta['ended_at'] - meta['started_at']:.0f} s", flush=True)
@@ -235,7 +247,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", nargs="*", default=None, help="restrict to these conditions")
     ap.add_argument("--scenarios", nargs="*", default=None, help="restrict to these scenarios")
     ap.add_argument("--out", default=os.path.join(ROOT, "results", "eval"))
+    ap.add_argument("--warm-start", default=None,
+                    help="memory.json of an earlier run: its observations and statements are replayed into every "
+                         "memory condition before the agents start (the experience is reused across campaigns)")
     a = ap.parse_args(argv)
+    if a.warm_start and not os.path.exists(a.warm_start):
+        sys.exit(f"{a.warm_start} not found")
     cfg = SERIES[a.series]
     out_root = os.path.join(a.out, a.series)
     os.makedirs(out_root, exist_ok=True)
@@ -246,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
     for i, (s, c, r) in enumerate(runs, 1):
         print(f"[{i}/{len(runs)}]", end=" ")
-        failed += run_one(a.series, cfg, s, c, r, out_root)["status"] != "ok"
+        failed += run_one(a.series, cfg, s, c, r, out_root, a.warm_start)["status"] != "ok"
     print(f"done: {len(runs) - failed} ok, {failed} not ok. Metrics: python -m evaluation.metrics {out_root}")
     return 1 if failed else 0
 

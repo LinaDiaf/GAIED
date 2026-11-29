@@ -1,10 +1,11 @@
 ## Provenance-grounded memory and analysis for scientific agents (this fork)
 
-This fork adds `pgmem`: a shared, persistent memory for GAIED's agents, built as a property graph in Redis (typed
-entries for results, experiences, knowledge and procedures, entity and feature nodes, and typed relations between
-them) whose entries reference Flowcept provenance records; a hybrid retrieval (keywords, embeddings, graph); and an
-independent analysis agent that reads provenance and the graph together, traces what
-rests on a problem, and sends guidance to the agents during execution.
+This fork adds `pgmem`: a shared, persistent memory for GAIED's agents, organized in five spaces separated by who
+writes them (observations written by code, the agents' experiences, the analysis agent's judgments, consolidated
+knowledge and guidance), linked in one property graph in Redis whose typed relations ground every interpretation in
+the observations and Flowcept tasks it rests on; a routed hybrid retrieval (keywords, embeddings, graph); and an
+independent, online analysis agent that judges what the agents observe and state, consolidates what the measurements
+support into reusable knowledge, and guides the agents during execution.
 
 - Design, configuration and usage: [`docs/PGMEM.md`](docs/PGMEM.md)
 - Running everything locally with Docker: [`INSTALLATION.md`](INSTALLATION.md)

@@ -1,18 +1,27 @@
 """
 What a scientific agent does with the shared memory, at the integration points of its workflow. The agent never
-touches the graph: it calls these methods, and the code creates the nodes and edges.
+touches the graph: it calls these methods, and the code creates the nodes and edges. It writes two spaces only: S1
+through the code of its tool (an observation per computation) and S2 for itself (its attempts and statements).
 
-  planning, critique,   context(): the memory relevant to the current task, retrieved by pgmem/retrieval.py and
-  revision              completed with each entry's neighbors, and the analysis agent's guidance
-  experiment selection  explored(): what the team already measured or saw fail; the query_memory tool the agent may
-                        call itself (answer()); claim_or_wait(): an existing result, or the per-entity lock
-  execution             record_result() -> M1 ABOUT its entity; record_failure() -> M2 failure ABOUT its entity
-  conclusion            record_conclusion(): the agent's statements (M3, ABOUT the entities and features they name,
-                        SUPPORTED_BY / CONTRADICTED_BY / EXPLAINS what they cite, origin "llm") and the iteration's
-                        attempt (M2), which its results and failures are PART_OF
+  experiment selection  explored(): what the team already computed or saw fail (S1); the query_memory tool the
+                        agent may call itself (answer(), every space); claim_or_wait(): an existing result, or the
+                        per-entity lock
+  execution             record_result() / record_failure() -> one observation (S1) ABOUT its entity
+  conclusion            record_conclusion(): the agent's statements (S2 claims, ABOUT the entities and features they
+                        name, with the evidence they cite: edges of origin llm) and the iteration's attempt (S2),
+                        which RAN the observations of the iteration
+  planning, critique,   context(node): a section per space the node needs (routing), retrieved by
+  revision              pgmem/retrieval.py and completed with what the other spaces say about each node
 
-Modes (Config.mode): basic = results shared and the lock; structured = the whole memory; full = structured + the
-analysis agent's guidance. Every call is a few Redis operations; none waits for the analysis agent.
+Routing (PGMEM_ROUTING; off: every node reads every section):
+  plan      S4 established knowledge and procedures that apply, S1 best results and results related to the task
+  critique  S2 the agent's own recent attempts and statements with their S3 verdicts, S2 related statements of the
+            team with their verdicts, S1 related failures
+  update    S5 the guidance received, S4 procedures that apply and established knowledge, S1 best results
+GAIED runs `plan` once; `update` re-plans every later iteration, so it also receives the team's best results.
+
+Modes (Config.mode): basic = observations shared and the lock; structured = S1 and S2 written and read; full =
+structured + the analysis agent's spaces. Every call is a few Redis operations; none waits for the analysis agent.
 """
 from __future__ import annotations
 
@@ -28,8 +37,8 @@ from . import retrieval
 from .config import Config
 from .domain import DOMAIN
 from .embeddings import Embedder
-from .goal import ranked, score
-from .schema import EPISTEMIC_STATUS, ProvRef, attempt, failure, knowledge, result
+from .goal import ranked
+from .schema import CODE, EPISTEMIC_STATUS, Node, attempt, claim, observation
 from .store import MemoryStore
 
 log = logging.getLogger("pgmem.agent")
@@ -39,6 +48,7 @@ CURRENT_NODE: contextvars.ContextVar[str | None] = contextvars.ContextVar("pgmem
 CURRENT_AGENT: contextvars.ContextVar[str | None] = contextvars.ContextVar("pgmem_agent", default=None)
 
 EXCERPT = 1500                                 # characters of plan and conclusions kept in an attempt
+BEST = 3                                       # best results shown for reference
 
 KNOWLEDGE_INSTRUCTION = f"""
 
@@ -52,6 +62,7 @@ show; "hypothesis": a conjecture to be tested; "explanation": a proposed reason 
 "explains"). Cite only {DOMAIN.entities} from the results."""
 
 _BLOCK = re.compile(r"\n?\s*\**KNOWLEDGE\**\s*:?\s*\n?", re.I)
+NODES = ("plan", "critique", "update")
 
 
 def from_env(agent_name: str) -> "MemoryClient | None":
@@ -70,47 +81,49 @@ class MemoryClient:
         self.s, self.cfg, self.agent = store, cfg, agent
         self.emb = Embedder(store, cfg.embed_model, cfg.embed_url) if "semantic" in cfg.channels else None
         self.seed = DOMAIN.seed_of(agent)        # the entity the agent starts from, if the domain knows it
-        self.best: float | None = None          # this agent's best value, to describe each attempt's outcome
         self.iteration = 0
-        self._results: list[str] = []           # this iteration: results computed, failures, results reused
-        self._failures: list[str] = []
+        self._ran: list[str] = []               # this iteration: observations computed, results reused
         self._reused: list[str] = []
         self._proposals: list[str] = []
+        self._known: list[str] = []
+        self._failed: list[str] = []
         self._proposed_at: float | None = None
-        self._best_start: float | None = None
         self._recent_proposals: list[str] = []
         self._recent_failure_classes: set[str] = set()
 
-    # ------------------------------------------------------------------ experiment selection
+    # ------------------------------------------------------------------ experiment selection (S1)
+    def _observations(self, kind: str) -> list[Node]:
+        return [o for o in self.s.all("S1") if o.kind == kind]
+
     def explored(self) -> str:
-        """Team-wide list of measured (and, with the structured memory, failed) entities, for tool calling."""
-        measured = [f"{e.key} ({e.data['value']:.4g} {e.data['unit']})".replace(" )", ")") for e in self.s.all("M1")
-                    if e.data.get("value") is not None]
+        """Team-wide list of computed (and, with the structured memory, failed) entities, for tool calling."""
+        measured = [f"{o.key} ({o.data['value']:.4g} {o.data['unit']})".replace(" )", ")")
+                    for o in self._observations("value")]
         what = DOMAIN.entities.capitalize()
         out = (f"\n{what} already computed by the team (do not repeat): " + ", ".join(measured)) if measured else ""
         if self.cfg.structured:
-            failed = sorted({e.key for e in self.s.all("M2") if e.kind == "failure"})
+            failed = sorted({o.key for o in self._observations("failed")})
             if failed:
                 out += f"\n{what} whose computation failed (do not repeat): " + ", ".join(failed)
         return out
 
     def lookup(self, x: str, conditions: dict) -> float | None:
-        """An existing result for the same entity under the same conditions, if any."""
+        """An existing value for the same entity under the same conditions, if any (a reuse, not a new
+        observation)."""
         key = DOMAIN.canonical(x)
-        for e in self.s.by_key("M1", key):
-            c = e.data.get("conditions", {})
-            if all(c.get(k) == v for k, v in conditions.items()) and e.data.get("value") is not None:
-                self.s.emit("reused", {"entry": e.id, "agent": self.agent, "key": key})
-                self._seen(e.data["value"])
+        for o in self.s.by_key("S1", key):
+            c = o.data.get("conditions", {})
+            if o.kind == "value" and all(c.get(k) == v for k, v in conditions.items()):
+                self.s.emit("reused", {"node": o.id, "agent": self.agent, "key": key})
                 self._reused.append(key)
-                return float(e.data["value"])
+                return float(o.data["value"])
         return None
 
     # ------------------------------------------------------------------ coordination (lock per entity)
     _RELEASE = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
     def _claim_key(self, key: str) -> str:
-        return self.s._k("claim", key)
+        return self.s._k("lock", key)
 
     async def claim_or_wait(self, x: str, conditions: dict, poll_s: float = 1.0) -> tuple[float | None, str | None]:
         """Before computing: (value, None) when the result exists or arrives while another computation of the same
@@ -127,7 +140,7 @@ class MemoryClient:
                 if value is not None:
                     self._waited(key, t0, "result")
                     return value, None
-                failed = [e for e in self.s.by_key("M2", key) if e.kind == "failure" and e.created_at >= t0]
+                failed = [o for o in self.s.by_key("S1", key) if o.kind == "failed" and o.created_at >= t0]
                 if failed:
                     self._waited(key, t0, "failure")
                     raise RuntimeError(f"{failed[0].data['error'] or 'computation failed'} (computed by another call)")
@@ -150,108 +163,91 @@ class MemoryClient:
                                "outcome": outcome})
 
     def record_proposals(self, proposed: list[str]) -> None:
+        """What the agent proposes, and what S1 already held about it at that moment (kept in the attempt)."""
         keys = [DOMAIN.canonical(x) for x in proposed]
-        self._proposals, self._proposed_at, self._best_start = keys, time.time(), self.best
+        self._proposals, self._proposed_at = keys, time.time()
         if keys:
             self._recent_proposals = (keys + self._recent_proposals)[:20]
-        # what the memory holds when the proposals are made (the analysis agent reads the event later, after this
-        # agent's own new results are stored, so it must not recompute this itself)
-        known = [k for k in keys if self.s.by_key("M1", k)]
-        failed = [k for k in keys if any(e.kind == "failure" for e in self.s.by_key("M2", k))]
+        held = {k: self.s.by_key("S1", k) for k in keys}
+        self._known = [k for k in keys if any(o.kind == "value" for o in held[k])]
+        self._failed = [k for k in keys if any(o.kind == "failed" for o in held[k])]
         self.s.emit("proposals", {"agent": self.agent, "iteration": self.iteration, "keys": keys,
-                                  "known": known, "failed": failed})
+                                  "known": self._known, "failed": self._failed})
 
-    # ------------------------------------------------------------------ execution
+    # ------------------------------------------------------------------ execution (S1, written by the tool's code)
+    def _observe(self, x: str, value: float | None, fclass: str | None, error: str, conditions: dict,
+                 task_id: str | None, workflow_id: str | None, campaign_id: str | None) -> str:
+        key = DOMAIN.canonical(x)
+        prov = {k: v for k, v in {"task_id": task_id, "workflow_id": workflow_id, "campaign_id": campaign_id,
+                                  "subtype": "parsl_task", "activity_id": DOMAIN.computation}.items() if v}
+        oid, merged = self.s.add_observation(observation(key, x, value, fclass, error, conditions, self.agent,
+                                                         self.iteration, prov, campaign_id))
+        if not merged and DOMAIN.valid(key):
+            self.s.link(oid, self.s.entity(key), "ABOUT", CODE)
+        self._ran.append(oid)
+        return oid
+
     def record_result(self, x: str, value: float, conditions: dict, task_id: str | None,
                       workflow_id: str | None, campaign_id: str | None) -> str:
-        key = DOMAIN.canonical(x)
-        prov = ProvRef(task_id=task_id, workflow_id=workflow_id, campaign_id=campaign_id, subtype="parsl_task",
-                       activity_id=DOMAIN.computation)
-        eid, merged = self.s.add(result(key, DOMAIN.quantity, value, DOMAIN.unit, conditions, self.agent, prov,
-                                        campaign_id, spelling=x))
-        if DOMAIN.valid(key):
-            self.s.link(eid, self.s.entity(key), "ABOUT", self.agent)
-        self._seen(value)
-        self._results.append(eid)
-        self.s.emit("result", {"entry": eid, "agent": self.agent, "key": key, "task_id": task_id, "merged": merged})
-        return eid
+        return self._observe(x, float(value), None, "", conditions, task_id, workflow_id, campaign_id)
 
     def record_failure(self, x: str, error: str, task_id: str | None, workflow_id: str | None,
                        campaign_id: str | None) -> str | None:
         if not self.cfg.structured:
             return None
-        key, fclass = DOMAIN.canonical(x), DOMAIN.failure_class(error)
-        prov = ProvRef(task_id=task_id, workflow_id=workflow_id, campaign_id=campaign_id, subtype="parsl_task")
-        eid, _ = self.s.add(failure(key, fclass, str(error), self.agent, self.iteration, x, [prov.to_dict()],
-                                    campaign_id))
-        if DOMAIN.valid(key):
-            self.s.link(eid, self.s.entity(key), "ABOUT", self.agent)
-        self._failures.append(eid)
+        fclass = DOMAIN.failure_class(error)
         self._recent_failure_classes.add(fclass)
-        self.s.emit("failure", {"entry": eid, "agent": self.agent, "key": key, "failure_class": fclass,
-                                "task_id": task_id})
-        return eid
+        return self._observe(x, None, fclass, str(error), {}, task_id, workflow_id, campaign_id)
 
-    def _seen(self, value) -> None:
-        if isinstance(value, (int, float)) and (self.best is None or score(value) > score(self.best)):
-            self.best = float(value)
-
-    # ------------------------------------------------------------------ conclusion
+    # ------------------------------------------------------------------ conclusion (S2, written by the agent)
     def conclude_instruction(self) -> str:
         return KNOWLEDGE_INSTRUCTION if self.cfg.structured else ""
 
     def record_conclusion(self, text: str, plan: str, prov: dict | None) -> str:
-        """Store the agent's statements (M3) and this iteration's attempt (M2); return the conclusions without the
+        """Store this iteration's attempt and the agent's statements (S2); return the conclusions without the
         KNOWLEDGE block, as the workflow continues with them."""
         if not self.cfg.structured:
             return text
         body, items = split_knowledge(text)
         prov_refs = [prov] if prov else []
-        ids = [kid for it in items if (kid := self._statement(it, prov_refs))]
-        if ids:
-            self.s.emit("knowledge", {"entries": ids, "agent": self.agent})
-        before = self._best_start
-        improved = None if before is None and self.best is None else self.best != before   # best only moves forward
-        aid, _ = self.s.add(attempt(
-            f"{self.agent}, iteration {self.iteration}: {len(self._proposals)} proposed, {len(self._results)} "
-            f"computed, {len(self._reused)} reused, {len(self._failures)} failed"
-            + (f", best {self.best:.4g}" if self.best is not None else ""), self.agent, self.iteration,
-            self._proposals, self._proposed_at, self._reused, improved, before, self.best, plan[:EXCERPT],
-            body[:EXCERPT], prov_refs,
-            self.cfg.campaign_id))
-        for eid in self._results + self._failures:
-            self.s.link(eid, aid, "PART_OF", self.agent)
-        self.s.emit("attempt", {"entry": aid, "agent": self.agent, "iteration": self.iteration})
+        a = attempt(self.agent, self.iteration, self._proposals, self._proposed_at, self._known, self._failed,
+                    self._reused, plan[:EXCERPT], body[:EXCERPT], prov_refs, self.cfg.campaign_id)
+        claims = [c for it in items if (c := self._claim(it, prov_refs)) is not None]
+        self.s.add(a, {"agent": self.agent, "iteration": self.iteration, "claims": [c.id for c in claims]})
+        for oid in dict.fromkeys(self._ran):
+            if self.s.exists(oid):
+                self.s.link(a.id, oid, "RAN", self.agent)
         self.iteration += 1
-        if not self._failures:                  # failure classes met in the last iteration stay "recent"
-            self._recent_failure_classes = set()
-        self._results, self._failures, self._reused, self._proposals = [], [], [], []
+        if not any(o.kind == "failed" for o in self.s.get_many(self._ran)):
+            self._recent_failure_classes = set()           # failure classes met in the last iteration stay recent
+        self._ran, self._reused, self._proposals, self._known, self._failed = [], [], [], [], []
         return body
 
-    def _statement(self, it: dict, prov_refs: list[dict]) -> str | None:
+    def _claim(self, it: dict, prov_refs: list[dict]) -> Node | None:
         stmt = str(it.get("statement", "")).strip()
         if not stmt:
             return None
         status = it.get("epistemic_status") if it.get("epistemic_status") in EPISTEMIC_STATUS else "hypothesis"
-        kid, _ = self.s.add(knowledge(stmt, status, self.agent, scope=str(it.get("scope", "")),
-                                      uncertainty=str(it.get("uncertainty", "")), prov_refs=prov_refs,
-                                      campaign_id=self.cfg.campaign_id))
+        c = claim(stmt, status, self.agent, self.iteration, scope=str(it.get("scope", "")),
+                  uncertainty=str(it.get("uncertainty", "")), prov=prov_refs, campaign_id=self.cfg.campaign_id)
+        self.s.add(c, {"agent": self.agent, "iteration": self.iteration})
+        about = set(DOMAIN.entities_in(stmt))
         cited = {"SUPPORTED_BY": it.get("supporting"), "CONTRADICTED_BY": it.get("contradicting"),
                  "EXPLAINS": it.get("explains")}
-        about = set(DOMAIN.entities_in(stmt))
         for rel, xs in cited.items():
             for x in xs if isinstance(xs, list) else []:
                 key = DOMAIN.canonical(str(x))
-                found = self.s.by_key("M1", key)[:1] or [e for e in self.s.by_key("M2", key) if e.kind == "failure"][:1]
-                for e in found:             # the agent's citation of its evidence: proposed, not checked
-                    self.s.link(kid, e.id, rel, self.agent, "llm")
+                obs = self.s.by_key("S1", key)
+                obs = [o for o in obs if o.kind == "value"][:1] if rel != "EXPLAINS" else obs[:1]
+                for o in obs:              # the agent's citation of its evidence: proposed, not checked
+                    self.s.link(c.id, o.id, rel, self.agent, "llm")
                     about.add(key)
         for key in about:
             if DOMAIN.valid(key):
-                self.s.link(kid, self.s.entity(key), "ABOUT", self.agent)
+                self.s.link(c.id, self.s.entity(key), "ABOUT", self.agent)
         for f in DOMAIN.features_named_in(stmt):
-            self.s.link(kid, self.s.feature(f), "ABOUT", self.agent)
-        return kid
+            self.s.link(c.id, self.s.feature(f), "ABOUT", self.agent)
+        return c
 
     # ------------------------------------------------------------------ planning, critique, revision
     def task_query(self, text: str, entities: list[str] | None = None) -> retrieval.Query:
@@ -260,74 +256,102 @@ class MemoryClient:
         xs = list(entities or []) + ([self.seed] if self.seed else []) + self._recent_proposals
         return retrieval.build_query(text, xs, self._recent_failure_classes)
 
-    def _retrieve(self, category: str, q: retrieval.Query, **kw) -> list:
-        return retrieval.retrieve(self.s, category, q, self.cfg.retrieval_limit, self.cfg.channels, self.emb, **kw)
+    def _retrieve(self, space: str, q: retrieval.Query, **kw) -> list:
+        return retrieval.retrieve(self.s, space, q, self.cfg.retrieval_limit, self.cfg.channels, self.emb, **kw)
 
-    def _procedures(self, q: retrieval.Query) -> list[tuple]:
-        return [(e, why) for e in self.s.all("M4") if (why := retrieval.applicable(e, q, self.s))][
+    def _procedures(self, q: retrieval.Query) -> list[tuple[Node, str]]:
+        return [(p, why) for p in self.s.all("S4", ("proc",)) if (why := retrieval.applicable(p, q, self.s))][
             :self.cfg.retrieval_limit]
 
-    def _found(self, q: retrieval.Query) -> dict:
-        return {"M1": self._retrieve("M1", q, keep=lambda e: e.data.get("value") is not None),
-                "M2": self._retrieve("M2", q, kinds=("failure", "diagnosis", "attempt"), keep=_worth_showing),
-                "M3": self._retrieve("M3", q)}
+    def _best(self, exclude: set) -> list[Node]:
+        values = [o for o in self._observations("value") if retrieval.flag_of(self.s, o) is None]
+        return [o for o in ranked(values) if o.id not in exclude][:BEST]
+
+    def _sections(self, node: str, q: retrieval.Query) -> tuple[list, dict, list]:
+        """(sections as (title, nodes, line function), retrieved nodes with their channel ranks, items to mark as
+        delivered)."""
+        d = lambda n: retrieval.describe(self.s, n)  # noqa: E731
+        hits, out, deliver = {}, [], []
+        nodes = NODES if not self.cfg.routing else (node,)
+        want = {s for n in nodes for s in {"plan": ("S4k", "S4p", "S1b", "S1r"),
+                                           "critique": ("S2own", "S2team", "S1f"),
+                                           "update": ("S5", "S4p", "S4k", "S1b")}.get(n, ())}
+        if not self.cfg.guidance:
+            want -= {"S4k", "S4p", "S5"}           # the analysis agent's spaces exist only in full
+
+        def take(name: str, found: list) -> list[Node]:
+            for n, _, r in found:
+                hits[n.id] = r
+            return [n for n, _, _ in found]
+        if "S5" in want:
+            gs = self.s.pending_guidance(self.agent)
+            deliver += gs
+            out.append(("Guidance from the analysis agent (S5)", gs,
+                        lambda g: f"{g.text} [{g.data['epistemic_status']}]"))
+        if "S4p" in want:
+            procs = self._procedures(q)
+            deliver += [p for p, _ in procs]
+            out.append(("Procedures that apply now (S4)", [p for p, _ in procs],
+                        lambda p, why=dict((p.id, w) for p, w in procs): f"{d(p)} Applies because {why[p.id]}."))
+        if "S4k" in want:
+            facts = take("S4k", self._retrieve("S4", q, types=("fact",), keep=lambda n: retrieval.active(self.s, n)))
+            out.append(("Established team knowledge (S4), checked against the results", facts, d))
+        shown: set = set()
+        if "S1r" in want:
+            rel = take("S1r", self._retrieve("S1", q, keep=lambda n: n.kind == "value"))
+            shown |= {n.id for n in rel}
+            out.append((f"Results on {DOMAIN.entities} related to the current task (S1)", rel, d))
+        if "S1b" in want:
+            out.append(("Best results of the team so far, for reference (S1)", self._best(shown), d))
+        if "S2own" in want:
+            mine = sorted(self.s.by_key("S2", self.agent), key=lambda n: -n.created_at)[:3]
+            own_claims = [c for i in (self.iteration - 1, self.iteration - 2)
+                          for c in self.s.by_key("S2", f"{self.agent}|{i}")]
+            out.append(("Your recent attempts (S2)", mine, d))
+            out.append(("Your statements and the analysis agent's verdicts (S2, S3)", own_claims, d))
+        if "S2team" in want:
+            team = take("S2team", self._retrieve("S2", q, types=("clm",), keep=lambda n: n.author != self.agent))
+            out.append(("Related statements of the team, with their verdicts (S2, S3)", team, d))
+        if "S1f" in want:
+            fails = take("S1f", self._retrieve("S1", q, keep=lambda n: n.kind == "failed"))
+            out.append(("Failed computations related to the task (S1)", fails, d))
+        return out, hits, deliver
 
     def context(self, node: str, query: str) -> str:
-        """The memory section added to a node's prompt; guidance shown here is marked delivered."""
+        """The memory section added to a node's prompt; guidance and procedures shown here are marked delivered."""
         if not self.cfg.structured:
             return ""
         q = self.task_query(query)
-        found, procs = self._found(q), self._procedures(q)
-        shown = {e.id for e, _, _ in found["M1"]}
-        best = [e for e in ranked(self.s.all("M1")) if e.id not in shown][:3]
-        d = lambda e: retrieval.describe(self.s, e)  # noqa: E731
-        sections = [
-            (f"Results on {DOMAIN.entities} related to the current task (M1)", [d(e) for e, _, _ in found["M1"]]),
-            ("Best results of the team so far, for reference (M1)", [d(e) for e in best]),
-            ("Relevant experiences of the team (M2)",
-             [f"[{'improving attempt' if e.kind == 'attempt' else e.kind}] {d(e)}" for e, _, _ in found["M2"]]),
-            ("Team knowledge related to the task (M3), with its evidence and verdict", [d(e) for e, _, _ in found["M3"]]),
-            ("Procedures that apply now (M4)", [f"{d(e)} Applies because {why}." for e, why in procs])]
-        parts = [f"{title}:\n" + "\n".join(f"- {line}" for line in lines) for title, lines in sections if lines]
-        self._log("context", q, found, procs, node=node, query=query[:200],
-                  extra_m1=[e.id for e in best])
-        if self.cfg.guidance:
-            gs = self.s.pending_guidance(self.agent)
-            if gs:
-                parts.append("Guidance from the analysis agent:\n" + "\n".join(
-                    f"- {g.message} [{g.epistemic_status}]" for g in gs))
-                for g in gs:
-                    self.s.mark_delivered(g.id, self.agent, node)
+        sections, hits, deliver = self._sections(node, q)
+        parts = [f"{title}:\n" + "\n".join(f"- {fn(n)}" for n in nodes) for title, nodes, fn in sections if nodes]
+        if deliver:
+            self.s.mark_delivered(deliver, self.agent, node)
+        self.s.emit("context", {"agent": self.agent, "iteration": self.iteration, "node": node,
+                                "entities": q.entities, "query": query[:200],
+                                "sections": {t: [n.id for n in ns] for t, ns, _ in sections if ns},
+                                "ranks": hits})
         return ("\n\nSHARED MEMORY\n" + "\n\n".join(parts)) if parts else ""
-
-    def _log(self, event: str, q: retrieval.Query, found: dict, procs: list, extra_m1: list | None = None,
-             **payload) -> None:
-        """What was retrieved, with the rank each channel gave (the evaluation judges relevance from this)."""
-        entries = {c: [e.id for e, _, _ in v] for c, v in found.items()}
-        entries["M1"] += extra_m1 or []
-        entries["M4"] = [e.id for e, _ in procs]
-        ranks = {e.id: r for v in found.values() for e, _, r in v}
-        self.s.emit(event, {"agent": self.agent, "iteration": self.iteration, "entities": q.entities,
-                            "entries": entries, "ranks": ranks, **payload})
 
     # ------------------------------------------------------------------ on demand
     def answer(self, question: str, entity: str | None = None) -> str:
-        """The query_memory tool: what the memory holds about the question and the entity asked about, each entry
-        with its neighbors and its Flowcept task."""
+        """The query_memory tool: what every space holds about the question and the entity asked about, each node
+        labelled with its space and completed, with its Flowcept task."""
         t0 = time.time()
         q = self.task_query(question, [entity] if entity else None)
         if entity and DOMAIN.valid(entity):     # the entity asked about, not the agent's other ones
             q = retrieval.build_query(question, [entity], self._recent_failure_classes)
-        found, procs = self._found(q), self._procedures(q)
-        lines = []
-        for c, hits in found.items():
-            for e, _, _ in hits:
-                task = retrieval.task_of(e)
-                lines.append(f"[{e.kind} {e.id}] {retrieval.describe(self.s, e)}"
+        spaces = ("S1", "S2", "S3", "S4") if self.cfg.guidance else ("S1", "S2")
+        lines, hits = [], {}
+        for sp in spaces:
+            keep = (lambda n: retrieval.active(self.s, n)) if sp == "S4" else None
+            for n, _, r in self._retrieve(sp, q, keep=keep):
+                hits[n.id] = r
+                task = retrieval.task_of(n)
+                lines.append(f"[{sp} {n.type} {n.id}] {retrieval.describe(self.s, n)}"
                              + (f" (Flowcept task {task})" if task else ""))
-        lines += [f"[procedure {e.id}] {retrieval.describe(self.s, e)} Applies because {why}." for e, why in procs]
-        self._log("memory_query", q, found, procs, question=question[:300], entity=entity,
-                  seconds=round(time.time() - t0, 3))
+        self.s.emit("memory_query", {"agent": self.agent, "iteration": self.iteration, "entities": q.entities,
+                                     "question": question[:300], "entity": entity, "ranks": hits,
+                                     "sections": {"answer": list(hits)}, "seconds": round(time.time() - t0, 3)})
         return "\n".join(lines) if lines else "The shared memory has nothing related to this question yet."
 
     def tool(self):
@@ -339,16 +363,17 @@ class MemoryClient:
         return StructuredTool.from_function(
             query_memory, name="query_memory",
             description=f"Ask the team's shared memory before deciding: results on a {DOMAIN.entity} and related "
-                        f"ones, failures, knowledge with its verdict, procedures. Args: question (text), entity "
-                        f"(optional, the {DOMAIN.entity} you are considering, in {DOMAIN.notation}).")
+                        f"ones, failures, statements with their verdicts, established knowledge, procedures. Args: "
+                        f"question (text), entity (optional, the {DOMAIN.entity} you are considering, in "
+                        f"{DOMAIN.notation}).")
 
 
-def _worth_showing(e) -> bool:
-    """Experiences shown to agents: failures, diagnoses (explanations come with the failures they explain), and
-    attempts that improved."""
-    if e.kind == "attempt":
-        return e.data.get("improved") is True
-    return not (e.kind == "diagnosis" and e.data["rule"] == "failure_explanation")
+def best_value(store: MemoryStore, agent: str | None = None) -> float | None:
+    """The best reliable value (of one agent, or of the team), by the goal's score."""
+    vals = [o for o in store.all("S1") if o.kind == "value" and (agent is None or o.data.get("agent") == agent)
+            and retrieval.flag_of(store, o) is None]
+    best = ranked(vals)[:1]
+    return float(best[0].data["value"]) if best else None
 
 
 def split_knowledge(text: str) -> tuple[str, list[dict]]:

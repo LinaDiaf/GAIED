@@ -27,7 +27,7 @@ def score(value: float) -> float:
 
 
 def ranked(results: list) -> list:
-    """M1 results with a value, best first."""
+    """Observations with a value, best first."""
     return sorted((e for e in results if e.data.get("value") is not None), key=lambda e: -score(e.data["value"]))
 
 
