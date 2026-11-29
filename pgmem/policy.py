@@ -145,14 +145,14 @@ def range_issues(value) -> list[str]:
 
 # ---------------------------------------------------------------------------------------------- outliers
 OUTLIER_MIN_SAMPLES = 5
-OUTLIER_Z = 3.5          # Iglewicz and Hoaglin: a modified z-score above 3.5 marks an outlier
+OUTLIER_MADS = 5.0       # slower than the median by more than 5 median absolute deviations
 
 
 def is_outlier(sample: list[float], x: float) -> bool:
-    """Whether x is an upper outlier of the sample: modified z-score 0.6745 (x - median) / MAD > 3.5, with at least
-    OUTLIER_MIN_SAMPLES values. Robust to the outliers themselves; no scale to tune."""
+    """Whether x is an upper outlier of the sample: x > median + 5 * MAD (MAD: the median absolute deviation, not
+    rescaled), with at least OUTLIER_MIN_SAMPLES values. A sample without spread (MAD 0) reports nothing."""
     if len(sample) < OUTLIER_MIN_SAMPLES:
         return False
     med = statistics.median(sample)
     mad = statistics.median(abs(v - med) for v in sample)
-    return mad > 0 and 0.6745 * (x - med) / mad > OUTLIER_Z
+    return mad > 0 and x > med + OUTLIER_MADS * mad

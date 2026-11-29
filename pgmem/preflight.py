@@ -11,13 +11,15 @@ Mode (PGMEM_PREFLIGHT):
   warn    computes the decision, logs it, always returns "allow" (`would_block` tells what block would have done)
   block   returns "block" when the entity must not be computed
 
+Reuse of existing results is not decided here: MemoryClient.claim_or_wait does it. Call this check only when
+claim_or_wait returned no value, i.e. when the entity is about to be computed.
+
 Blocked, in this order (a certain, entity-level reason):
-  1. a reliable result already exists: not blocked (the memory reuses it at no cost), the check ends
-  2. the entity is not well-formed (the domain cannot read it)
-  3. the entity failed at least twice (a repeated failure)
-  4. a guidance for this agent whose action is "block" lists the entity in `avoid_keys`
-A guidance about a feature pattern ("fails on entities with feature F") is only a warning: the entity is untested and
-blocking every entity with the feature would stop the exploration.
+  1. the entity is not well-formed (the domain cannot read it)
+  2. the entity failed at least twice (a repeated failure)
+  3. a guidance for this agent whose action is "block" lists the entity in `avoid_keys`
+A guidance about a failure pattern (it names both a failure class and a feature the entity has) is only a warning:
+the entity is untested and blocking every entity with the feature would stop the exploration.
 """
 from __future__ import annotations
 
@@ -26,7 +28,6 @@ from dataclasses import asdict, dataclass, field
 
 from . import policy
 from .domain import DOMAIN
-from .retrieval import unreliable
 from .store import MemoryStore
 
 log = logging.getLogger("pgmem.preflight")
@@ -46,16 +47,9 @@ class Decision:
         return asdict(self)
 
 
-def _reliable_result(store: MemoryStore, key: str) -> bool:
-    return any(isinstance(e.data.get("value"), (int, float)) and unreliable(store, e) is None
-               for e in store.by_key("M1", key))
-
-
 def evaluate(store: MemoryStore, entity: str, agent: str) -> Decision:
     """The checks, whatever the mode: a Decision with `would_block` and the reasons."""
     key = DOMAIN.canonical(entity)
-    if _reliable_result(store, key):
-        return Decision("allow", "a reliable result exists: the memory reuses it", "result_exists")
     if not DOMAIN.valid(entity):
         return Decision("block", f"{key or entity!r} is not a well-formed {DOMAIN.entity}", "invalid_entity",
                         would_block=True)
@@ -69,8 +63,8 @@ def evaluate(store: MemoryStore, entity: str, agent: str) -> Decision:
         return Decision("block", f"{key} is listed in guidance to avoid: {avoided[0].message[:160]}",
                         "guidance_avoid", [g.id for g in avoided], would_block=True)
     feats = DOMAIN.features(key)
-    matched = [g for g in guidance if g.check.get("feature") and g.check["feature"] in feats]
-    warnings = [f"{key} has the {DOMAIN.feature} {g.check['feature']} that fails with {g.check.get('failure_class')}"
+    matched = [g for g in guidance if g.check.get("failure_class") and g.check.get("feature") in feats]
+    warnings = [f"{key} has the {DOMAIN.feature} {g.check['feature']} that fails with {g.check['failure_class']}"
                 for g in matched]
     return Decision("allow", "no reason to block", "ok", [g.id for g in matched], warnings=warnings)
 

@@ -23,7 +23,8 @@ prompts of explanations, procedures and advice, so that they serve it):
              goal drift: the LLM reads the plan and conclusions against the goal, its finding is kept only when the
              sentence it quotes is in the agent's text (then the goal is recalled to that agent); two iterations
              without improvement
-  provenance redundant computations, LLM calls without tool calls, tasks in error (Flowcept records)
+  provenance redundant computations, LLM calls without tool calls, tasks in error, stalled node cycles, retry storms,
+             unusually slow tasks (Flowcept records)
 
 Processing: the rules run as soon as an event arrives; the LLM's interpretation (explanations, procedures, claim
 forms, advice) goes to a queue of its own, served only when no memory event is waiting, so that a slow or rate-limited
@@ -39,8 +40,9 @@ import json
 import logging
 import os
 import socket
+import statistics
 import time
-from collections import Counter
+from collections import Counter, deque
 
 import redis
 
@@ -49,7 +51,7 @@ from .config import Config
 from .domain import DOMAIN
 from .goal import quoted_in, ranked, score
 from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, SUGGEST_DIRECTION, AnalysisLLM
-from .provenance import ProvenanceIndex, as_dict, brief, duration_of, entity_of, is_computation, make_source
+from .provenance import ProvenanceIndex, agent_of, as_dict, duration_of, entity_of, is_computation, make_source
 from .retrieval import describe, procedure_history, unreliable
 from .schema import Entry, Guidance, diagnosis, entity_node, feature_node, procedure
 from .store import MemoryStore
@@ -57,6 +59,9 @@ from .store import MemoryStore
 log = logging.getLogger("pgmem.analyzer")
 ME = "analysis-agent"
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
+RULE_ATTEMPTS = 3         # tries of the provenance rules on one record before it is given up
+DURATION_WINDOW = 200     # earlier tasks of one activity a duration is compared with (the most recent ones)
+LLM_CALL_RULES = ("llm_without_tool_calls", "retry_storm")
 
 def _intent(a: Entry) -> str:
     """What an agent wrote of its aims in an iteration: its plan and conclusions."""
@@ -84,6 +89,9 @@ class Analyzer:
         self.consumer = consumer or f"{socket.gethostname()}-{os.getpid()}"
         self.stats_key = store._k("analyzer", "stats")
         self.count_provenance = True           # records received during the run (provenance coverage)
+        self._retry: deque = deque()           # (record, attempt) whose provenance rules failed
+        self._streaks: dict = {}               # workflow -> tool-less LLM calls in a row
+        self._durations: dict = {}             # (campaign, subtype, activity) -> durations of the latest tasks
         if source is not None:                 # 0 until records arrive: "none received" differs from "not measured"
             store.r.hsetnx(self.stats_key, "provenance_records", 0)
         for stream in (self.stream, self.tasks):
@@ -110,11 +118,8 @@ class Analyzer:
         n = sum(self._handle(self.stream, i, f, self._on_event)
                 for i, f in self._read(self.stream, 50, block_ms, retry_idle_ms))
         if self.source is not None:
-            for rec in self.source.poll():
-                self._on_provenance(rec)
-                if self.count_provenance:
-                    self.s.r.hincrby(self.stats_key, "provenance_records", 1)
-                n += 1
+            n += self._retry_provenance()
+            n += self._read_provenance()
         if n == 0:
             n += sum(self._handle(self.tasks, i, f, self._on_task)
                      for i, f in self._read(self.tasks, 1, None, retry_idle_ms))
@@ -131,8 +136,11 @@ class Analyzer:
         except Exception as exc:  # noqa: BLE001 - kept pending, retried later: no analysis work is lost
             log.warning("%s %s left pending (%s: %s)", stream.rsplit(":", 1)[-1], msg_id, type(exc).__name__, exc)
             return False
-        finally:   # overhead of the analysis agent, kept for the evaluation
-            self.s.r.hincrbyfloat(self.stats_key, "event_seconds", time.time() - t0)
+        finally:   # overhead of the analysis agent, kept for the evaluation (llm_task_seconds is part of it)
+            spent = time.time() - t0
+            self.s.r.hincrbyfloat(self.stats_key, "event_seconds", spent)
+            if stream == self.tasks:
+                self.s.r.hincrbyfloat(self.stats_key, "llm_task_seconds", spent)
         self.s.r.sadd(done, msg_id)
         self.s.r.xack(stream, self.group, msg_id)
         return True
@@ -164,6 +172,8 @@ class Analyzer:
                     "preflight": [self._on_preflight]}
         if event == "attempt":
             self._judge_guidance(p)
+        if event == "failure" and (f := self.s.get(p["entry"])) is not None:
+            self._correlate_failure(f)           # provenance <-> memory, in every configuration of the sources
         for handler in handlers.get(event, []) if rules else []:
             handler(p)
 
@@ -192,6 +202,8 @@ class Analyzer:
                 about = entity_node(key)         # a diagnosis keyed by an entity is about it
             if about:
                 self.s.link(did, about, "ABOUT", ME)
+        if tids := [r["task_id"] for r in prov_refs or [] if isinstance(r, dict) and r.get("task_id")]:
+            self.s.r.sadd(self.s._k("analyzer", "occurrences", did), *tids)      # later occurrences too
         for node in dict.fromkeys(based_on):
             if self.s.exists(node):
                 self.s.link(did, node, "DIAGNOSED_FROM", ME)
@@ -280,8 +292,7 @@ class Analyzer:
         # appears in Flowcept as a tool_call and a parsl_task: count the parsl_task records, as the memory does
         computed = {r["task_id"] for e in self.s.by_key("M1", key) for r in e.prov_refs if r.get("task_id")}
         camp = {r.get("campaign_id") for r in m1.prov_refs}
-        computed |= {r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
-                     and r.get("campaign_id") in camp and DOMAIN.canonical(entity_of(r) or "") == key}
+        computed |= {r["task_id"] for c in camp for r in self.index.computations_of(c, key)}
         if len(computed) > 1:
             results = [e.id for e in self.s.by_key("M1", key)]
             did, new = self._diagnose("redundant_computation", key, f"{key} was computed {len(computed)} times",
@@ -335,7 +346,6 @@ class Analyzer:
         if f is None:
             return
         key, fclass, spelling = f.key, f.data["failure_class"], f.data.get("spelling") or f.key
-        self._correlate_failure(f)
         same = [e for e in self.s.by_key("M2", key) if e.kind == "failure"]
         if len(same) > 1:                        # the same entity failed again
             confirmed = DOMAIN.confirm_cause(fclass, spelling)      # the reason, when the domain can check it
@@ -394,7 +404,8 @@ class Analyzer:
         about = self.s.feature(feat) if feat else None
         task = {"key": key, "failure_class": fclass, "feature": feat, "failures": [e.id for e in failures]}
         if self._fired("recurring_failure", key):
-            self._diagnose("recurring_failure", key, "", "technical_failure", "observation", task["failures"])
+            self._diagnose("recurring_failure", key, "", "technical_failure", "observation", task["failures"],
+                           [r for e in failures for r in e.prov_refs])
             if self.cfg.structured and not self.s.by_key("M4", key) and self.s.r.sadd(
                     self.s._k("analyzer", "drafting"), key):       # the earlier draft was unusable: once more
                 self._defer("draft", **task)
@@ -690,48 +701,90 @@ class Analyzer:
             self._guide(_as_text(adv["advice"]), "workflow", "hypothesis", [p["diagnosis"]], p["agent"])
 
     # ================================================================== provenance records
+    def _read_provenance(self) -> int:
+        """Process the new Flowcept records; returns how many."""
+        t0 = time.time()
+        records = self.source.poll()
+        for rec in records:
+            self._on_provenance(rec)
+        if records:
+            if self.count_provenance:
+                self.s.r.hincrby(self.stats_key, "provenance_records", len(records))
+            self._spent("provenance_seconds", t0)
+        return len(records)
+
+    def _spent(self, name: str, t0: float) -> None:
+        """Time spent on provenance; reading it again after the run is counted apart from the online overhead."""
+        self.s.r.hincrbyfloat(self.stats_key, name if self.count_provenance else f"post_{name}", time.time() - t0)
+
     def _on_provenance(self, rec: dict) -> None:
-        self._on_provenance_rules(rec)
-        try:                                     # the behaviour detectors never stop the analysis agent
+        """The rules, then the behaviour detectors. Neither ever stops the analysis agent."""
+        self._try_rules(rec, 1)
+        try:
             self._behaviour(rec)
         except Exception as exc:  # noqa: BLE001
             log.warning("behaviour detectors skipped a record (%s: %s)", type(exc).__name__, exc)
 
+    def _try_rules(self, rec: dict, attempt: int) -> None:
+        try:
+            self._on_provenance_rules(rec)
+        except Exception as exc:  # noqa: BLE001 - tried again at the next step, then given up and counted
+            log.warning("provenance rules failed on a record, attempt %d (%s: %s)", attempt, type(exc).__name__, exc)
+            if attempt < RULE_ATTEMPTS:
+                self._retry.append((rec, attempt + 1))
+            else:
+                self.s.r.hincrby(self.stats_key, "provenance_errors", 1)
+
+    def _retry_provenance(self) -> int:
+        """Try again the rules that failed on a record at an earlier step; returns how many were tried."""
+        n, t0 = len(self._retry), time.time()
+        for _ in range(n):
+            self._try_rules(*self._retry.popleft())
+        if n:
+            self._spent("provenance_seconds", t0)
+        return n
+
     def _on_provenance_rules(self, rec: dict) -> None:
         sub = rec.get("subtype")
-        if is_computation(rec) and sub == "parsl_task":
-            key = DOMAIN.canonical(entity_of(rec) or "")
-            ids = sorted({r["task_id"] for r in self.index.computations() if r.get("subtype") == "parsl_task"
-                          and r.get("campaign_id") == rec.get("campaign_id")
-                          and DOMAIN.canonical(entity_of(r) or "") == key})
+        if is_computation(rec) and sub == "parsl_task" and (key := DOMAIN.canonical(entity_of(rec) or "")):
+            ids = sorted(r["task_id"] for r in self.index.computations_of(rec.get("campaign_id"), key))
             if len(ids) > 1:
                 self._diagnose("redundant_computation", key, f"{key} was computed {len(ids)} times", "workflow",
                                "observation", [e.id for e in self.s.by_key("M1", key)], [{"task_id": t} for t in ids])
-        elif sub == "llm_call":
-            if as_dict(rec.get("used")).get("has_tools") and not as_dict(rec.get("generated")).get("tool_calls"):
-                wf = rec.get("workflow_id", "")
-                self._diagnose("llm_without_tool_calls", wf, "An LLM call asked for tool calls returned none (the "
-                               "agent retries)", "workflow", "observation", [],
-                               [{"task_id": rec.get("task_id"), "subtype": "llm_call", "workflow_id": wf}])
-        elif str(rec.get("status", "")) == "ERROR":
+        if sub == "llm_call" and as_dict(rec.get("used")).get("has_tools") \
+                and not as_dict(rec.get("generated")).get("tool_calls"):
+            wf = rec.get("workflow_id", "")
+            self._diagnose("llm_without_tool_calls", wf, "An LLM call asked for tool calls returned none (the "
+                           "agent retries)", "workflow", "observation", [],
+                           [{"task_id": rec.get("task_id"), "subtype": "llm_call", "workflow_id": wf}],
+                           self._agent_context(rec))
+        if str(rec.get("status", "")) == "ERROR":      # whatever the task, a failed computation included
             self._diagnose("task_error", str(rec.get("activity_id")), f"Tasks {rec.get('activity_id')} ended in "
                            f"ERROR (first error: {str(rec.get('stderr'))[:200]})", "technical_failure",
                            "observation", self._failures_of_task(rec.get("task_id")),
                            [{"task_id": rec.get("task_id"), "subtype": sub}])
 
+    @staticmethod
+    def _agent_context(rec: dict) -> dict:
+        agent = agent_of(rec)
+        return {"agent": agent, "agent_campaign": rec.get("campaign_id")} if agent else {}
+
     # ------------------------------------------------------------------ provenance <-> memory
     def _failures_of_task(self, task_id: str | None) -> list[str]:
-        """The memory failures recorded for one Flowcept task (the same task id in their provenance references)."""
+        """The memory failures recorded for one Flowcept task (the same task id in their provenance references),
+        among those whose event was processed; a later one is linked by _correlate_failure."""
         if not task_id:
             return []
-        return [e.id for e in self.s.all("M2") if e.kind == "failure"
-                and any(r.get("task_id") == task_id for r in e.prov_refs)][:20]
+        return sorted(self.s.r.smembers(self.s._k("analyzer", "task_failures", str(task_id))))[:20]
 
     def _correlate_failure(self, f: Entry) -> None:
         """A memory failure whose Flowcept task ended in ERROR: the task_error diagnosis of that activity is
         also based on this failure (the other direction is made when the provenance record arrives)."""
         for ref in f.prov_refs:
-            rec = self.index.get(ref.get("task_id") or "")
+            if not ref.get("task_id"):
+                continue
+            self.s.r.sadd(self.s._k("analyzer", "task_failures", str(ref["task_id"])), f.id)
+            rec = self.index.get(ref["task_id"])
             if rec is not None and str(rec.get("status", "")) == "ERROR":
                 did = self._fired("task_error", str(rec.get("activity_id")))
                 if did:
@@ -739,12 +792,13 @@ class Analyzer:
 
     # ------------------------------------------------------------------ behaviour of the execution
     def _behaviour(self, rec: dict) -> None:
-        """Detectors on the execution: stalled node cycles, retry storms, slow tasks."""
+        """Detectors on the execution: stalled node cycles, retry storms, slow tasks. Each looks only at what is
+        next to the new record, so the cost per record does not grow with the campaign."""
         wf, sub = rec.get("workflow_id"), rec.get("subtype")
         if sub == "langgraph_node" and wf:
-            self._detect_loop(wf)
+            self._detect_loop(wf, rec["task_id"])
         elif sub == "llm_call" and wf:
-            self._detect_storm(wf)
+            self._detect_storm(rec)
         if sub in ("tool_call", "parsl_task", "langgraph_node"):
             self._detect_outlier(rec)
 
@@ -754,12 +808,14 @@ class Analyzer:
         n = len(cycle)
         return not any(n % d == 0 and cycle == cycle[:d] * (n // d) for d in range(1, n))
 
-    def _detect_loop(self, wf: str) -> None:
+    def _detect_loop(self, wf: str, task_id: str) -> None:
         """A cycle of 1 to 3 nodes repeated PGMEM_LOOP_N times in a row without reaching a progress node
         (simulate, conclude): the graph turns without computing or concluding. A full iteration contains a
-        progress node, so the normal repetition of iterations is no loop."""
-        nodes = self.index.nodes(wf)
-        seq, n, progress = [str(r.get("activity_id")) for r in nodes], policy.loop_n(), policy.progress_nodes()
+        progress node, so the normal repetition of iterations is no loop. Only the nodes around the new one are
+        read (a loop of the longest cycle fits in that window)."""
+        n, progress = policy.loop_n(), policy.progress_nodes()
+        nodes = self.index.nodes_around(task_id, 3 * n)
+        seq = [str(r.get("activity_id")) for r in nodes]
         for size in (1, 2, 3):
             i = 0
             while i + size * n <= len(seq):
@@ -769,44 +825,48 @@ class Analyzer:
                 if reps >= n and self._primitive(cycle) and not set(cycle) & progress:
                     refs = [{"task_id": r["task_id"], "subtype": "langgraph_node", "workflow_id": wf}
                             for r in nodes[i:i + reps * size]][:20]
-                    self._diagnose("loop_detected", f"{wf}|{'>'.join(cycle)}",
-                                   f"Workflow {wf[:8]}: the node cycle {' -> '.join(cycle)} repeated {reps} times "
-                                   f"without reaching {' or '.join(sorted(progress))}", "workflow", "observation",
-                                   [], refs)
+                    same = min(cycle[j:] + cycle[:j] for j in range(size))    # a-b and b-a are one loop
+                    self._diagnose("loop_detected", f"{wf}|{'>'.join(same)}",
+                                   f"Workflow {wf[:8]}: the node cycle {' -> '.join(cycle)} repeated at least "
+                                   f"{reps} times without reaching {' or '.join(sorted(progress))}", "workflow",
+                                   "observation", [], refs)
                     i += reps * size
                 else:
                     i += 1
 
-    def _detect_storm(self, wf: str) -> None:
-        """PGMEM_STORM_N (default: the first call and its TOOL_CALL_RETRIES retries) LLM calls in a row that asked
-        for tool calls and returned none in one workflow: the agent gave up (the per-call rule sees each call, this
-        sees the series)."""
-        streak: list[str] = []
-        for r in self.index.records():           # arrival order
-            if r.get("workflow_id") != wf or r.get("subtype") != "llm_call" or not as_dict(r.get("used")).get(
-                    "has_tools"):
-                continue
-            if as_dict(r.get("generated")).get("tool_calls"):
-                streak = []
-                continue
-            streak.append(r["task_id"])
-            if len(streak) >= policy.storm_n():
-                self._diagnose("retry_storm", f"{wf}|{streak[0]}", f"Workflow {wf[:8]}: {len(streak)} LLM calls in a "
-                               "row asked for tool calls and returned none", "workflow", "observation", [],
-                               [{"task_id": t, "subtype": "llm_call", "workflow_id": wf} for t in streak[:20]])
+    def _detect_storm(self, rec: dict) -> None:
+        """PGMEM_STORM_N (default: the first call and its TOOL_CALL_RETRIES retries) LLM calls in a row, in one
+        workflow, that asked for tool calls and returned none: the agent gave up (the per-call rule sees each call,
+        this sees the series). Any other LLM call of the workflow ends the series: one that returned tool calls, or
+        one that did not ask for any."""
+        wf = rec.get("workflow_id")
+        if not as_dict(rec.get("used")).get("has_tools") or as_dict(rec.get("generated")).get("tool_calls"):
+            self._streaks.pop(wf, None)
+            return
+        streak = self._streaks.setdefault(wf, [])
+        if len(streak) < max(20, policy.storm_n()):
+            streak.append(rec["task_id"])
+        if len(streak) >= policy.storm_n():
+            self._diagnose("retry_storm", f"{wf}|{streak[0]}", f"Workflow {wf[:8]}: {len(streak)} LLM calls in a "
+                           "row asked for tool calls and returned none", "workflow", "observation", [],
+                           [{"task_id": t, "subtype": "llm_call", "workflow_id": wf} for t in streak[:20]],
+                           self._agent_context(rec))
 
     def _detect_outlier(self, rec: dict) -> None:
-        """A task much slower than the similar tasks seen before (modified z-score above 3.5, at least 5 similar
-        tasks). LLM calls are left out: their duration follows the prompt, not the activity."""
-        dur, sub, act = duration_of(rec), rec.get("subtype"), rec.get("activity_id")
+        """A task slower than median + 5 MAD of the earlier tasks of the same activity (at least 5 of them, the
+        latest DURATION_WINDOW). LLM calls are left out: their duration follows the prompt, not the activity."""
+        dur = duration_of(rec)
         if dur is None:
             return
-        sample = [d for r in self.index.records() if r.get("subtype") == sub and r.get("activity_id") == act
-                  and r.get("task_id") != rec.get("task_id") and (d := duration_of(r)) is not None]
+        sub, act = rec.get("subtype"), rec.get("activity_id")
+        seen = self._durations.setdefault((str(rec.get("campaign_id")), sub, str(act)),
+                                          deque(maxlen=DURATION_WINDOW))
+        sample = list(seen)
+        seen.append(dur)
         if policy.is_outlier(sample, dur):
-            typical = sorted(sample)[len(sample) // 2]
+            typical = statistics.median(sample)
             self._diagnose("duration_outlier", str(rec.get("task_id")), f"{sub} {act} took {dur:.1f} s, typically "
-                           f"{typical:.1f} s over {len(sample)} similar tasks", "workflow", "observation", [],
+                           f"{typical:.1f} s over {len(sample)} earlier similar tasks", "workflow", "observation", [],
                            [{"task_id": rec.get("task_id"), "subtype": sub, "workflow_id": rec.get("workflow_id")}])
 
     def _on_preflight(self, p: dict) -> None:
@@ -819,8 +879,10 @@ class Analyzer:
             self.s.r.hincrby(self.stats_key, "preflight_warnings", 1)
 
     # ================================================================== post-execution report
-    def _finding(self, e: Entry) -> dict:
-        """One diagnosis for the report: what, how serious, what to do, on what evidence, where, and why."""
+    def _finding(self, e: Entry, failures: list[Entry]) -> dict:
+        """One diagnosis for the report: what, how serious, what to do, on what evidence, where, and why. For the
+        rules on LLM calls, `related_failures` are the memory failures of the same agent in the same campaign: they
+        occurred in the same run, which does not show that one caused the other."""
         ctx = e.data.get("context") or {}
         rule = e.data["rule"]
         severity, action = ctx.get("severity"), ctx.get("action")
@@ -829,13 +891,18 @@ class Analyzer:
         affected = [d["node"] for d in ctx.get("affected") or [] if isinstance(d, dict) and "node" in d]
         tasks = [d.get("task_id") for d in ctx.get("downstream_tasks") or [] if isinstance(d, dict)]
         tasks += [r["task_id"] for r in e.prov_refs if isinstance(r, dict) and r.get("task_id")]
+        tasks += sorted(self.s.r.smembers(self.s._k("analyzer", "occurrences", e.id)))
+        agent = ctx.get("agent")
+        camp = ctx.get("agent_campaign") or e.campaign_id
+        related = [f.id for f in failures if f.author == agent and (camp is None or f.campaign_id in (None, camp))
+                   ] if agent and rule in LLM_CALL_RULES else []
         return {"id": e.id, "rule": rule, "text": e.text, "problem_type": e.data["problem_type"],
                 "epistemic_status": e.data["epistemic_status"], "severity": severity, "action": action,
                 "based_on": len(self.g.outgoing(e.id, ["DIAGNOSED_FROM"])),
                 "evidence": [x["target"] for x in self.g.outgoing(e.id, ["DIAGNOSED_FROM"])][:20],
                 "affected_nodes": affected, "affected_tasks": list(dict.fromkeys(t for t in tasks if t))[:20],
                 "provenance_chain": self._chain(e.prov_refs) or ctx.get("provenance_chain", []),
-                "root_cause": self._root_cause(e)}
+                "root_cause": self._root_cause(e), "agent": agent, "related_failures": related[:20]}
 
     def _root_cause(self, e: Entry) -> str | None:
         """The proposed or confirmed cause of a finding, when there is one: the explanation of a failure pattern, or
@@ -850,17 +917,26 @@ class Analyzer:
         return None
 
     def _tree_stats(self, records: list[dict]) -> dict:
-        trees = self.index.tree(self.cfg.campaign_id)
-        return {"workflows": len(trees), "tasks": len(records),
+        roots = self.index.tree(self.cfg.campaign_id)       # one per campaign
+        return {"campaigns": len(roots), "workflows": sum(len(r["children"]) for r in roots), "tasks": len(records),
                 "by_subtype": dict(Counter(r.get("subtype") for r in records)),
-                "max_depth": max((_tree_depth(t) for t in trees), default=0)}
+                "max_depth": max((_tree_depth(r) for r in roots), default=0)}
+
+    def _overhead(self, stats: dict) -> dict:
+        """What the analysis agent itself cost, in seconds and calls."""
+        names = ("event_seconds", "llm_task_seconds", "provenance_seconds", "post_provenance_seconds",
+                 "task_wait_seconds")
+        counts = ("provenance_records", "provenance_errors", "llm_calls", "tasks")
+        return {**{k: round(float(stats.get(k, 0)), 4) for k in names},
+                **{k: int(stats.get(k, 0)) for k in counts}}
 
     def post_execution(self) -> dict:
         """After a run: provenance summary (Flowcept's own analysis functions), findings, procedures with their
         history, guidance outcomes, strategy, coordination and the size of the memory graph."""
         if self.source is not None:
-            for rec in self.source.poll():
-                self._on_provenance(rec)
+            self._read_provenance()
+            while self._retry:
+                self._retry_provenance()
         records = self.index.records()
         report: dict = {"namespace": self.s.ns, "campaign_id": self.cfg.campaign_id}
         try:
@@ -876,7 +952,9 @@ class Analyzer:
         per_entity = Counter(DOMAIN.canonical(entity_of(r) or "") for r in comps)
         report["computations"] = {"total": len(comps), "distinct_entities": len(per_entity),
                                   "redundant": sum(n - 1 for n in per_entity.values() if n > 1)}
-        report["findings"] = [self._finding(e) for e in self.s.all("M2") if e.kind == "diagnosis"]
+        m2 = self.s.all("M2")
+        failures = [e for e in m2 if e.kind == "failure"]
+        report["findings"] = [self._finding(e, failures) for e in m2 if e.kind == "diagnosis"]
         report["severity_summary"] = {s: sum(1 for f in report["findings"] if f["severity"] == s)
                                       for s in reversed(policy.SEVERITIES)}
         report["action_summary"] = {a: sum(1 for f in report["findings"] if f["action"] == a)
@@ -885,6 +963,7 @@ class Analyzer:
         stats = self.s.r.hgetall(self.stats_key)
         report["preflight"] = {k: int(stats.get(k, 0)) for k in ("preflight_blocked", "preflight_warned",
                                                                   "preflight_warnings")}
+        report["overhead"] = self._overhead(stats)
         report["procedures"] = [{"id": e.id, "text": e.text, "history": procedure_history(self.s, e.id)}
                                 for e in self.s.all("M4")]
         judged = [x for g in self.s.all_guidance() for x in self.g.outgoing(g.id, ["APPLIED_IN"])]
@@ -918,7 +997,8 @@ def write_report(report: dict, out_dir: str) -> str:
              f"- computations: {report.get('computations')}", f"- coordination: {report.get('coordination')}",
              f"- guidance: {report.get('guidance')}", f"- strategy: {report.get('strategy')}",
              f"- severity: {report.get('severity_summary')}", f"- actions: {report.get('action_summary')}",
-             f"- provenance: {report.get('provenance_tree')}", f"- pre-flight: {report.get('preflight')}", "",
+             f"- provenance: {report.get('provenance_tree')}", f"- pre-flight: {report.get('preflight')}",
+             f"- overhead: {report.get('overhead')}", "",
              "## Findings (most severe first)", ""]
     order = {s: i for i, s in enumerate(reversed(policy.SEVERITIES))}
     for f in sorted(report.get("findings", []), key=lambda f: order.get(f.get("severity"), 9)):
@@ -927,8 +1007,13 @@ def write_report(report: dict, out_dir: str) -> str:
         if f.get("root_cause"):
             lines.append(f"  - cause: {f['root_cause']}")
         if f.get("provenance_chain"):
+            agents = dict.fromkeys(c["agent"] for c in f["provenance_chain"] if c.get("agent"))
             lines.append("  - where: " + " > ".join(str(c.get("activity_id") or c.get("subtype"))
-                                                    for c in f["provenance_chain"]))
+                                                    for c in f["provenance_chain"])
+                         + (f" (agent {', '.join(agents)})" if agents else ""))
+        if f.get("related_failures"):
+            lines.append(f"  - same agent also had {len(f['related_failures'])} computation failure(s) (co-occurrence, "
+                         "not a shown cause)")
         if f.get("affected_nodes") or f.get("affected_tasks"):
             lines.append(f"  - affected: {len(f['affected_nodes'])} node(s), {len(f['affected_tasks'])} task(s)")
     lines += ["", "## Procedures", ""] + [f"- {p['text']}: {p['history']}" for p in report.get("procedures", [])]
