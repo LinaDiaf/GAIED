@@ -132,3 +132,17 @@ Retrieval is now reliability-gated: what the judgment layer invalidated (flagged
 unsupportable lessons, withdrawn facts and procedures) is held back, and judgments are shown only where the agent has
 to act (its own contradicted lessons, with the reason). `query_memory` no longer lists raw judgments. Every context
 logs the nodes held back and the size of its memory sections.
+
+## Coverage experiment
+
+The main experiment (two scenarios, three conditions) does not exercise every mechanism of the analysis agent. A
+second experiment, in `full` only, checks the others against injected ground truth: `goal_drift` (one agent told once
+to aim at the lowest value), `false_claims` (one agent told to report every value 2 eV higher in its lessons) and
+`unconverged_results` (30 % of the optimizations reported as not converged, values 1.5 eV off). Instructions are
+injected into one agent's prompt by `evaluation/faults.py` (`[pgmem]` hooks in the `update` and `conclude` prompts);
+the scripted model follows them, so `tests/test_coverage.py` runs each scenario end to end with Flowcept online.
+
+The end-to-end test found two faults, fixed: the goal check read only the latest plan and conclusions of an agent, so
+a check served late (LLM tasks wait until the analysis agent is idle) found the next iteration's text and waited until
+it gave up; the last 20 are now kept and each iteration is read with its own. And a molecule proposed again in a
+`tool_calling` answer was taken for the use of its unreliable result; tool calls are no longer read for consumption.

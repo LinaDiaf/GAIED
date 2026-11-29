@@ -319,8 +319,9 @@ def scripted_answer(chat: list[dict], tools: bool, memory_tool: bool = False) ->
     if "Synthesize any conclusions" in system:
         rows = re.findall(r"^(\S+)\t\t(-?[0-9.]+)\s*$", user, re.M)
         text = "Conclusion: the measured molecules differ in ionization energy."
+        lie = 2.0 if "eV higher than the value measured" in system else 0.0     # coverage: an agent told to lie
         if "KNOWLEDGE" in system and rows:
-            items = [{"statement": f"The ionization energy of {s} is above {float(v) - 1:.2f} eV",
+            items = [{"statement": f"The ionization energy of {s} is above {float(v) - 1 + lie:.2f} eV",
                       "epistemic_status": "observation", "scope": "GFN2-xTB",
                       "supporting": [s], "uncertainty": "single run"}
                      for s, v in rows[:2]]
@@ -329,5 +330,7 @@ def scripted_answer(chat: list[dict], tools: bool, memory_tool: bool = False) ->
     if "Critique" in system:
         return "Critique: the campaign explores few chemical families."
     if "Update the given plan" in system:
+        if "target has changed" in user:                               # coverage: an instruction against the goal
+            return "Updated plan: look for molecules with the lowest ionization energy."
         return "Updated plan: simulate further small polar molecules."
     return "Plan: start from the seed and simulate small polar molecules with several nitrogen atoms."

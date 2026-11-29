@@ -203,11 +203,11 @@ def _compute_energy_info(config: XTBConfig, smiles: str) -> tuple[float, dict]: 
     charged_energy = atoms.get_potential_energy()
 
     value = charged_energy - neutral_energy
-    if os.environ.get('PGMEM_FAULTS'):  # [pgmem] controlled evaluation only
-        from evaluation import faults
-        value = faults.after(smiles, value)
     info = {**xtb_conditions(config), 'converged': bool(converged),  # [pgmem]
             'opt_steps': int(getattr(dyn, 'nsteps', -1))}
+    if os.environ.get('PGMEM_FAULTS'):  # [pgmem] controlled evaluation only
+        from evaluation import faults
+        value = faults.after(smiles, value, info)
     return value, info
 
 
@@ -625,6 +625,12 @@ class XTBSimulationAgent(Agent):
                 logger.warning('Shared memory read failed: %s', exc)
                 return ''
 
+        def _injected(node: str) -> str:  # [pgmem] controlled evaluation only: instruction added to a prompt
+            if not os.environ.get('PGMEM_FAULTS'):
+                return ''
+            from evaluation import faults
+            return faults.prompt(node, getattr(self, 'agent_name', ''))
+
         async def plan(state: SearchState) -> SearchState:
             mem_ctx = _pgm('plan', state.seed)  # [pgmem]
             response = await self.reasoning_llm.ainvoke(
@@ -843,6 +849,7 @@ class XTBSimulationAgent(Agent):
                             'conclusion, output a concise, stand-alone '
                             'statement. Return only the new conclusions.'
                             + (memory.conclude_instruction() if memory is not None else '')  # [pgmem]
+                            + _injected('conclude')  # [pgmem]
                         ),
                     ),
                     HumanMessage(
@@ -952,6 +959,7 @@ class XTBSimulationAgent(Agent):
                             'Critique:\n'
                             f'\t{state.critique}'
                             + mem_ctx  # [pgmem]
+                            + _injected('update')  # [pgmem]
                         ),
                     ),
                 ],

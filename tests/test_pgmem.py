@@ -723,6 +723,25 @@ def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message
         os.environ.pop("PGMEM_FAULTS_LOG")
 
 
+def test_coverage_faults_reach_one_agent_prompt_and_mark_results_unconverged():
+    from evaluation import faults
+    log = tempfile.mktemp()
+    rule = {"case": "goal_drift", "seed": "CCO", "node": "update", "calls": [2], "text": "Aim lower."}
+    os.environ.update({"PGMEM_FAULTS_LOG": log, "PGMEM_FAULTS": json.dumps(
+        {"prompt": rule, "unconverged": {"fraction": 1.0, "salt": "u", "value": -1.5}})})
+    try:
+        got = [faults.prompt("update", "CCO#a1"), faults.prompt("update", "CCO#a1"), faults.prompt("update", "CCO#a1"),
+               faults.prompt("update", "CN#b2"), faults.prompt("plan", "CCO#a1")]
+        assert got == ["", "\n\nAim lower.", "", "", ""], got
+        info = {"converged": True}
+        assert faults.after("CCO", 10.0, info) == 8.5 and info["converged"] is False
+        logged = [json.loads(line) for line in open(log)]
+        assert [(e["fault"], e.get("call") or e.get("key")) for e in logged] == [("prompt", 2), ("unconverged", "CCO")]
+    finally:
+        os.environ.pop("PGMEM_FAULTS")
+        os.environ.pop("PGMEM_FAULTS_LOG")
+
+
 def test_every_condition_of_the_evaluation_is_a_valid_configuration():
     from evaluation.config import CONDITIONS, SCENARIOS
     assert "injected" not in json.dumps(SCENARIOS).lower()

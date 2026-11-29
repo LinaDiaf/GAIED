@@ -194,8 +194,10 @@ provenance says what the agents read and wrote in each LLM call, which the memor
 to the calls). The agent uses the provenance for two things the memory cannot see:
 
 - **intent**: the plan (`plan`, `update` nodes) and the conclusions (`conclude` node) of each agent, read from its LLM
-  calls, are checked against the campaign goal (goal drift);
-- **consumption**: an agent whose LLM answer uses a result the memory holds as unreliable (often its own result, which
+  calls, are checked against the campaign goal (goal drift); the last 20 of each agent are kept, so an iteration is
+  read with its own plan (the last one before its proposals) and its own conclusions, however late its check runs;
+- **consumption**: an agent whose LLM answer (any node but `tool_calling`, where proposing a molecule again is not
+  using its result) uses a result the memory holds as unreliable (often its own result, which
   GAIED shows it without any warning) is asked to reassess what it concluded from it.
 
 Four functions, in this priority:
@@ -358,6 +360,7 @@ python tests/test_pgmem.py              # spaces, routing, verdicts, consolidati
 python tests/test_generic_domain.py     # the core with a non-chemical domain and with no domain at all
 python tests/test_pgmem_agent_loop.py   # GAIED's real agents and LangGraph loop with the analysis agent
 python tests/test_pgmem_flowcept.py     # Flowcept's online channel, as the analysis agent receives it
+python tests/test_coverage.py           # the coverage scenarios end to end: agents, Flowcept online, analysis agent
 ```
 
 References: [3] Mnemo (Cuadros et al., 2026); [4] CASCADE; [5] Magnolia; [7] Liu et al., lifelong materials agents;

@@ -66,6 +66,7 @@ ANOMALY_Z = 3.5           # the usual threshold of the modified z-score
 ANOMALY_WINDOW = 200      # recent reliable values an anomaly is judged against
 ANOMALY_MIN = 8           # values needed before any value is called anomalous
 EXCERPT = 1500            # characters of a plan or of conclusions read against the goal
+INTENT_KEPT = 20          # last plans and conclusions of each agent kept for the goal checks
 INTENT_WAIT_S = 120       # how long a goal check waits for the provenance of the agent's LLM calls
 PLAN_NODES = ("plan", "update")           # GAIED's nodes whose answer is the agent's plan
 _SMILES_CHAR = r"A-Za-z0-9@+\-\[\]()=#$/\\%."
@@ -615,14 +616,14 @@ class Analyzer:
     def _intent(self, a: Node) -> tuple[str, list[dict]] | None:
         """The plan and conclusions of the agent's iteration, as its LLM calls recorded them in Flowcept: the last plan
         before the iteration's proposals and the conclusions written after them. None while not received."""
-        h = self.s.r.hgetall(self._k("intent", a.author))
         t0, t1 = a.data.get("decided_at") or 0.0, a.created_at
-        concl_t = float(h.get("conclusion_t") or 0)
-        if not h.get("conclusion") or not (t0 <= concl_t <= t1 + 5):   # the conclude call precedes the episode
+        calls = [json.loads(c) for c in self.s.r.lrange(self._k("intent", a.author), 0, -1)]
+        concl = [c for c in calls if c["part"] == "conclusion" and t0 <= c["t"] <= t1 + 5]   # precedes the episode
+        if not concl:
             return None
-        text = f"{h.get('plan', '')}\n{h['conclusion']}"
-        prov = [{"task_id": h[k], "subtype": "llm_call"} for k in ("plan_task", "conclusion_task") if h.get(k)]
-        return text, prov
+        plan = [c for c in calls if c["part"] == "plan" and c["t"] <= t0][-1:]
+        text = "\n".join(c["text"] for c in plan + concl[-1:])
+        return text, [{"task_id": c["task"], "subtype": "llm_call"} for c in plan + concl[-1:] if c["task"]]
 
     def _task_goal_check(self, p: dict) -> None:
         """The LLM reads an iteration's plan and conclusions, taken from the provenance, against the goal. A drift it
@@ -689,9 +690,12 @@ class Analyzer:
         t = as_float(rec.get("ended_at")) or time.time()
         if node in PLAN_NODES or node == "conclude":
             part = "conclusion" if node == "conclude" else "plan"
-            self.s.r.hset(self._k("intent", agent), mapping={part: answer[:EXCERPT], f"{part}_t": t,
-                                                              f"{part}_task": rec.get("task_id") or ""})
-        self._consumed(agent, node, answer, rec)
+            key = self._k("intent", agent)
+            self.s.r.rpush(key, json.dumps({"part": part, "t": t, "text": answer[:EXCERPT],
+                                            "task": rec.get("task_id") or ""}))
+            self.s.r.ltrim(key, -INTENT_KEPT, -1)
+        if node != "tool_calling":           # proposing a computation again is not using its result
+            self._consumed(agent, node, answer, rec)
 
     def _consumed(self, agent: str, node: str | None, answer: str, rec: dict) -> None:
         """An unreliable result used in an agent's answer: the agent is asked once to reassess what it drew from it.
