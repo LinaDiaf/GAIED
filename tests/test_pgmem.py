@@ -399,6 +399,48 @@ def test_checks_are_deterministic_and_the_indexes_give_the_same_verdicts():
     assert verification.check(fe, sv)["reason"] == r["reason"]          # sufficient statistics = full scan
 
 
+def test_bounds_and_comparisons_accept_groups_of_entities():
+    values = {"CC(F)(F)F": (12.0, "o1"), "OCC(F)(F)F": (12.4, "o2"), "NCC(F)(F)F": (12.2, "o3"),
+              "CC#N": (11.0, "o4"), "OCC#N": (11.2, "o5"), "NCC#N": (10.9, "o6"), "CCO": (9.0, "o7")}
+    dv = verification.DictView(values)
+    norm = verification.normalize
+    bound = norm({"form": "bound", "entity": "feature:trifluoromethyl", "relation": "above", "value": 11.5})
+    assert bound["entity"] == "feature:trifluoromethyl"
+    assert verification.check(bound, dv)["verdict"] == "supported"
+    assert verification.check({**bound, "relation": "below"}, dv)["verdict"] == "contradicted"
+    groups = norm({"form": "comparison", "a": "feature:trifluoromethyl", "relation": "higher", "b": "feature:nitrile"})
+    r = verification.check(groups, dv)
+    assert r["verdict"] == "supported" and r["n"] == 3 and set(r["evidence"]) == {"o1", "o2", "o3", "o4", "o5", "o6"}
+    mixed = norm({"form": "comparison", "a": "CCO", "relation": "lower", "b": "feature:nitrile"})
+    assert verification.check(mixed, dv)["verdict"] == "supported"
+    assert norm({"form": "value", "entity": "feature:nitrile", "value": 11}) == {"form": "none"}   # one entity only
+    assert norm({"form": "bound", "entity": "feature:unknown", "relation": "above", "value": 1}) == {"form": "none"}
+    assert verification.entities_in_scope(groups) == ["*"]
+    cfg, s, _ = setup()
+    sv = verification.StoreView(s)
+    for k, (v, i) in values.items():
+        sv.admit(k, v, i)
+        s.entity(k)
+    assert verification.check(groups, sv)["reason"] == r["reason"]
+
+
+def test_a_supported_group_comparison_is_promoted():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    for x, v in (("CC(F)(F)F", 12.0), ("OCC(F)(F)F", 12.4), ("NCC(F)(F)F", 12.2),
+                 ("CC#N", 11.0), ("OCC#N", 11.2), ("NCC#N", 10.9)):
+        value(a1, x, v)
+    conclude(a1, [{"statement": "Trifluoromethyl molecules have a higher ionization energy than nitriles",
+                   "epistemic_status": "hypothesis"}])
+    drain(an)
+    c = s.by_key("S2", "a1|0")[0]
+    s.r.sadd(an._k("scope", "*"), c.id)
+    an._verdict(c, {"form": "comparison", "a": "feature:trifluoromethyl", "relation": "higher",
+                    "b": "feature:nitrile"}, "test")
+    f = [f for f in s.all("S4", ("fact",)) if f.kind == "group_statement"]
+    assert f and set(s.features_of(f[0].id)) == {"trifluoromethyl", "nitrile"}
+
+
 def test_statements_that_fit_no_form_are_not_sent_to_the_llm():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")

@@ -16,7 +16,8 @@ Metrics (the specification's list):
   provenance traceability     share of memory references to Flowcept tasks that resolve to a recorded task
   provenance coverage         provenance records received online by the analysis agent / records recorded
   memory retrieval            relevance of what was retrieved (structural criterion), per channel and access mode
-  consolidation               facts promoted to S4 (failure boundaries, feature effects), withdrawn, time to the first
+  consolidation               facts promoted to S4 (failure boundaries, feature effects, group statements), withdrawn,
+                              time to the first
   procedures, interventions   procedures shown, applied, effective; guidance delivered, applied, effective
                               (assessment judgments)
   knowledge maintenance       statements resting on corrupted results and whether they were flagged, directly or
@@ -228,6 +229,7 @@ def run_metrics(run_dir: str) -> dict:
               "procedures_justified": sum(1 for p in procs if x.targets(p["id"], "JUSTIFIED_BY")),
               "facts_failure_boundary": sum(1 for f in facts if f["kind"] == "failure_boundary"),
               "facts_feature_effect": sum(1 for f in facts if f["kind"] == "feature_effect"),
+              "facts_group_statement": sum(1 for f in facts if f["kind"] == "group_statement"),
               "facts_withdrawn": sum(1 for f in facts if x.retracted(f["id"]))})
     first = min((f["created_at"] for f in facts), default=None)
     m["first_consolidation_after_s"] = round(first - meta["started_at"], 1) if first else None
@@ -499,7 +501,8 @@ MEMORY_COLUMNS = [
     ("not effective", "guidance_not_effective"),
     ("procedures (motifs)", ("procedures", "procedure_motifs")), ("procedure effective / not", (
         "procedure_effective", "procedure_not_effective")),
-    ("facts: boundaries / effects / withdrawn", ("facts_failure_boundary", "facts_feature_effect", "facts_withdrawn")),
+    ("facts: boundaries / effects / group statements / withdrawn", (
+        "facts_failure_boundary", "facts_feature_effect", "facts_group_statement", "facts_withdrawn")),
     ("first consolidation (s)", "first_consolidation_after_s"),
 ]
 RETRIEVAL_COLUMNS = [

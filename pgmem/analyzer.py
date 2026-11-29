@@ -477,22 +477,31 @@ class Analyzer:
                                                f"({res['reason']})", [j.id]):
                 self._guide(f"Established knowledge withdrawn: \"{f.text}\" is no longer supported by the results "
                             f"({res['reason']}).", "scientific_contradiction", "observation", [fid])
-        elif (res["verdict"] == "supported" and form.get("form") == "feature_effect" and self.cfg.consolidation
+        elif (res["verdict"] == "supported" and verification.involves_group(form) and self.cfg.consolidation
               and res["n"] >= self.cfg.promotion_k):
-            self._promote_effect(c, form, res, j)
+            self._promote(c, form, res, j)
 
-    # ================================================================== consolidate: feature effects
-    def _promote_effect(self, c: Node, form: dict, res: dict, j: Node) -> None:
-        key = f"{form['feature']}|{form['direction']}"
+    # ================================================================== consolidate: verified generalizations
+    def _promote(self, c: Node, form: dict, res: dict, j: Node) -> None:
+        """A statement about a group of entities (a feature effect, a bound on a group's mean, a comparison with a
+        group), supported with k entities per group, becomes established knowledge. One fact per form."""
+        if form["form"] == "feature_effect":
+            kind, key = "feature_effect", f"{form['feature']}|{form['direction']}"
+            name = form["feature"].replace("_", " ")
+            text = (f"{DOMAIN.entities.capitalize()} with {name} have a "
+                    f"{'higher' if form['direction'] == 'increases' else 'lower'} {DOMAIN.quantity.replace('_', ' ')}")
+            feats = [form["feature"]]
+        else:
+            kind, key = "group_statement", json.dumps(form, sort_keys=True)
+            text = c.text
+            feats = [str(form.get(k))[len(verification.GROUP):] for k in ("entity", "a", "b")
+                     if verification.is_group(str(form.get(k, "")))]
         if self.s.r.hget(self._k("effect"), key):
             return
-        name = form["feature"].replace("_", " ")
-        f = fact("feature_effect", key, f"{DOMAIN.entities.capitalize()} with {name} have a "
-                 f"{'higher' if form['direction'] == 'increases' else 'lower'} {DOMAIN.quantity.replace('_', ' ')}",
-                 {"feature": form["feature"], "direction": form["direction"], "test": res["reason"], "n": res["n"],
-                  "support": f"verified on the results: {res['reason']}; stated by {c.author}"},
+        f = fact(kind, key, text, {"form": form, "test": res["reason"], "n": res["n"],
+                                   "support": f"verified on the results: {res['reason']}; stated by {c.author}"},
                  self.cfg.campaign_id)
-        self.s.add(f, {"rule": "feature_effect"})
+        self.s.add(f, {"rule": kind})
         self.s.r.hset(self._k("effect"), key, f.id)
         self.s.r.hset(self._k("promoted"), c.id, f.id)
         self.s.link(f.id, c.id, "PROMOTED_FROM", ME)
@@ -500,7 +509,8 @@ class Analyzer:
         for oid in res["evidence"]:
             if self.s.exists(oid):
                 self.s.link(f.id, oid, "SUPPORTED_BY", ME)
-        self.s.link(f.id, self.s.feature(form["feature"]), "ABOUT", ME)
+        for name in feats:
+            self.s.link(f.id, self.s.feature(name), "ABOUT", ME)
 
     # ================================================================== monitor and judge: attempts
     def _on_attempt(self, a: Node) -> None:

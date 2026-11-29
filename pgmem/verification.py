@@ -6,9 +6,15 @@ the analysis agent). V(X) is the measured value of entity X; tolerance and margi
 
   value           "V(X) is about v"                    |V(X) - v| <= value_tolerance
   bound           "V(X) is above / below v"            V(X) > v or < v
+                  "group G is above / below v"         one-sample t of the mean of G against v
   comparison      "X has a higher / lower V than Y"    V(X) - V(Y), undecided within comparison_margin
-  feature_effect  "feature F increases / decreases V"  Welch's t between entities with and without F,
-                                                       |t| >= T_THRESHOLD and at least MIN_GROUP entities per group
+                  with a group on one or both sides    one-sample t (a group against an entity's value) or Welch's t
+                                                       (two groups)
+  feature_effect  "feature F increases / decreases V"  Welch's t between entities with and without F
+
+A subject is an entity or a group: the entities that have a feature ("feature:<name>"). Every t test is decided at
+|t| >= T_THRESHOLD with at least MIN_GROUP entities per group; a group statement is a generalization, which the
+analysis agent may promote to S4 when its verdict is supported with k entities per group.
 
 Three verdicts: supported, contradicted, inconclusive (no checkable form, missing or unreliable results, no clear
 difference). Missing evidence never gives "contradicted". A verdict says whether the team's current results agree
@@ -46,6 +52,28 @@ def could_be_checked(statement: str) -> bool:
     return bool(DOMAIN.entities_in(statement) or re.search(r"\d", statement) or DOMAIN.features_named_in(statement))
 
 
+GROUP = "feature:"
+
+
+def _subject(x) -> str | None:
+    """An entity in its canonical spelling, or a group "feature:<name>" of the domain's vocabulary; None if neither."""
+    x = str(x).strip()
+    if x.lower().startswith(GROUP):
+        name = x[len(GROUP):].strip().lower().replace(" ", "_")
+        return GROUP + name if name in DOMAIN.feature_names else None
+    k = DOMAIN.canonical(x)
+    return k if DOMAIN.valid(k) else None
+
+
+def is_group(subject: str) -> bool:
+    return subject.startswith(GROUP)
+
+
+def involves_group(form: dict) -> bool:
+    return form.get("form") == "feature_effect" or any(
+        is_group(str(form.get(k, ""))) for k in ("entity", "a", "b"))
+
+
 def normalize(form: dict) -> dict:
     """Check the LLM's structured form; anything not checkable becomes {"form": "none"}."""
     if not isinstance(form, dict) or form.get("form") not in FORMS:
@@ -53,15 +81,15 @@ def normalize(form: dict) -> dict:
     c = {"form": form["form"]}
     try:
         if c["form"] in ("value", "bound"):
-            c["entity"], c["value"] = DOMAIN.canonical(form["entity"]), float(form["value"])
-            ok = DOMAIN.valid(c["entity"])
+            c["entity"], c["value"] = _subject(form["entity"]), float(form["value"])
+            ok = c["entity"] is not None and not (c["form"] == "value" and is_group(c["entity"]))
             if c["form"] == "bound":
                 c["relation"] = form.get("relation")
                 ok = ok and c["relation"] in ("above", "below")
         elif c["form"] == "comparison":
-            c["a"], c["b"] = DOMAIN.canonical(form["a"]), DOMAIN.canonical(form["b"])
+            c["a"], c["b"] = _subject(form["a"]), _subject(form["b"])
             c["relation"] = form.get("relation")
-            ok = DOMAIN.valid(c["a"]) and DOMAIN.valid(c["b"]) and c["relation"] in ("higher", "lower") \
+            ok = c["a"] is not None and c["b"] is not None and c["relation"] in ("higher", "lower") \
                 and c["a"] != c["b"]
         else:
             c["feature"], c["direction"] = form.get("feature"), form.get("direction")
@@ -74,11 +102,13 @@ def normalize(form: dict) -> dict:
 def entities_in_scope(form: dict) -> list[str]:
     """The entities whose new results can change the verdict ("*": every entity, for a feature effect)."""
     f = form.get("form")
+    if involves_group(form):
+        return ["*"]
     if f in ("value", "bound"):
         return [form["entity"]]
     if f == "comparison":
         return [form["a"], form["b"]]
-    return ["*"] if f == "feature_effect" else []
+    return []
 
 
 # ---------------------------------------------------------------------------------------------- views
@@ -203,6 +233,8 @@ def check(form: dict, view, min_group: int = MIN_GROUP) -> dict:
                 "evidence": evidence, "n": n}
 
     f = form.get("form")
+    if f in ("bound", "comparison") and involves_group(form):
+        return _check_groups(form, view, min_group)
     if f in ("value", "bound"):
         if (r := missing(form["entity"])) is not None:
             return r
@@ -240,6 +272,60 @@ def check(form: dict, view, min_group: int = MIN_GROUP) -> dict:
         return decided(diff > 0 if form["direction"] == "increases" else diff < 0, reason, view.evidence(feat), n)
     return {"verdict": "inconclusive", "reason": "cannot be checked against the results", "checkable": False,
             "evidence": [], "n": 0}
+
+
+def _group(view, subject: str) -> tuple[int, float, float]:
+    return view.group_stats(subject[len(GROUP):])[0]
+
+
+def _t_one(st: tuple[int, float, float], v: float) -> float:
+    """One-sample t of a group's mean against a value."""
+    mean, var = _mean_var(st)
+    se = math.sqrt(var / st[0])
+    return (mean - v) / se if se > 0 else (math.copysign(math.inf, mean - v) if mean != v else 0.0)
+
+
+def _check_groups(form: dict, view, min_group: int) -> dict:
+    """A bound or a comparison with a group on at least one side: a t test, decided at |t| >= T_THRESHOLD."""
+    def inconclusive(reason: str, n: int) -> dict:
+        return {"verdict": "inconclusive", "reason": reason, "checkable": True, "evidence": [], "n": n}
+
+    def side(subject: str):
+        """(statistics, constant, label): a group gives statistics, an entity a constant value."""
+        if is_group(subject):
+            st = _group(view, subject)
+            return st, None, f"{subject[len(GROUP):]} (n={st[0]}, mean {_v(_mean_var(st)[0], 2) if st[0] else '-'})"
+        got = view.value(subject)
+        return None, (got[0] if got else None), f"{subject} ({_v(got[0]) if got else 'no reliable result'})"
+
+    if form["form"] == "bound":
+        st, _, label = side(form["entity"])
+        if st[0] < min_group:
+            return inconclusive(f"{label}: need {min_group} results", st[0])
+        t, higher = _t_one(st, form["value"]), form["relation"] == "above"
+        ids = view.evidence(form["entity"][len(GROUP):])
+        reason = f"{label} vs {_v(form['value'])}, t={t:.1f}"
+    else:
+        (sa, ca, la), (sb, cb, lb) = side(form["a"]), side(form["b"])
+        n = min(x[0] for x in (sa, sb) if x is not None)
+        if (sa is None and ca is None) or (sb is None and cb is None):
+            return inconclusive(f"{la} vs {lb}: a result is missing", 0)
+        if n < min_group:
+            return inconclusive(f"{la} vs {lb}: need {min_group} results per group", n)
+        if sa is not None and sb is not None:
+            (ma, va), (mb, vb) = _mean_var(sa), _mean_var(sb)
+            se = math.sqrt(va / sa[0] + vb / sb[0])
+            t = (ma - mb) / se if se > 0 else (math.copysign(math.inf, ma - mb) if ma != mb else 0.0)
+        else:
+            t = _t_one(sa, cb) if sa is not None else -_t_one(sb, ca)
+        higher = form["relation"] == "higher"
+        ids = [i for s in (form["a"], form["b"]) if is_group(s) for i in view.evidence(s[len(GROUP):])]
+        reason = f"{la} vs {lb}, t={t:.1f}"
+    if abs(t) < T_THRESHOLD:
+        return inconclusive(reason + " (no clear difference)", n if form["form"] == "comparison" else st[0])
+    ok = t > 0 if higher else t < 0
+    return {"verdict": "supported" if ok else "contradicted", "reason": reason, "checkable": True,
+            "evidence": ids, "n": n if form["form"] == "comparison" else st[0]}
 
 
 # ---------------------------------------------------------------------------------------------- verdict nodes

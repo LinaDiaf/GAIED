@@ -10,7 +10,8 @@ answers; each space has a single writer, its own node types, its own life cycle 
   S3 judgments      What does the analysis agent conclude about it?   written by the analysis agent
      jdg            kind diagnosis | verdict | assessment | explanation | retraction (append-only)
   S4 consolidated   What does the team know and know how to do?       written by the analysis agent, by promotion
-     fact           kind feature_effect | failure_boundary: a generalization that passed the promotion rule
+     fact           kind feature_effect | group_statement | failure_boundary: a generalization that passed the
+                    promotion rule
      proc           a procedure for a failure class on entities with a feature, derived from a failure boundary
   S5 guidance       What should an agent do now?     written by the analysis agent, read by the scientific agents
      gd             a message to one agent or all, with a machine-checkable expectation
@@ -35,7 +36,7 @@ SPACE_TYPES = {s: tuple(t for t, sp in TYPES.items() if sp == s) for s in SPACES
 LEVEL = {"ent": 0, "feat": 0, "S1": 1, "S2": 2, "S3": 3, "S4": 4, "S5": 5}
 EPISTEMIC_STATUS = ("observation", "hypothesis", "explanation")
 JUDGMENT_KINDS = ("diagnosis", "verdict", "assessment", "explanation", "retraction")
-FACT_KINDS = ("feature_effect", "failure_boundary")
+FACT_KINDS = ("feature_effect", "group_statement", "failure_boundary")
 # the problem types the analysis agent tells apart in its diagnoses and guidance
 PROBLEM_TYPES = ("technical_failure", "data_quality", "workflow", "scientific_contradiction")
 ANALYST = "analysis-agent"

@@ -96,8 +96,9 @@ Agents hypothesize, code verifies, the analysis agent consolidates:
 4. **Promotion** (S4), with k = `PGMEM_PROMOTION_K` = 3 independent results:
    - *failure boundary*: k distinct entities with a feature failed with the same failure class, and more of them
      failed than succeeded (a class-level boundary when no feature is shared);
-   - *feature effect*: a statement "feature F increases / decreases the quantity" whose verdict is `supported` with at
-     least k entities in each group.
+   - *verified generalization*: a statement about a group of entities whose verdict is `supported` with at least k
+     entities in each group: a feature effect ("feature F increases the quantity"), a bound on a group's mean
+     ("nitriles are above 12 eV on average") or a comparison with a group ("CF3 molecules are higher than nitriles").
    Only generalizations are promoted: a statement about one or two entities would copy S1. A procedure (S4) is drafted
    by the LLM for each failure boundary, `DERIVED_FROM` it.
 5. **Withdrawal**: a retraction judgment (S3) `JUDGES` a fact when later results stop supporting it (the entities with
@@ -139,14 +140,21 @@ verdict, a fact with its support or its retraction, a procedure with its record.
 ## 6. Verdicts
 
 The LLM puts a statement in one of four forms; the check is deterministic, on reliable observations only (a value,
-no data-quality issue in the domain's sense, not flagged by the analysis agent):
+no data-quality issue in the domain's sense, not flagged by the analysis agent). A subject is an entity or a group,
+the entities that have a feature (`feature:<name>`, from the domain's vocabulary), so the forms are generic and
+cover statements about one entity and generalizations alike:
 
 | Form | Example (chemistry) | Check |
 |---|---|---|
 | value | "the IE of X is about v" | \|V(X) - v\| <= tolerance (domain: 0.05 eV) |
-| bound | "the IE of X is above v" | V(X) > v (or < v) |
-| comparison | "X has a higher IE than Y" | V(X) - V(Y), undecided within the margin (domain: 0.01 eV) |
-| feature effect | "a nitrile increases the IE" | Welch's \|t\| >= 2 between entities with and without the feature, 2 per group to decide |
+| bound | "the IE of X is above v"; "nitriles are above 12 eV on average" | V(X) > v; for a group, a one-sample t of its mean against v |
+| comparison | "X has a higher IE than Y"; "CF3 molecules are higher than nitriles" | V(X) - V(Y), undecided within the margin (domain: 0.01 eV); with a group, a one-sample t (group against an entity) or Welch's t (two groups) |
+| feature effect | "a nitrile increases the IE" | Welch's t between entities with and without the feature |
+
+Every t test is decided at \|t\| >= 2 with at least 2 entities per group. The design follows hypothesis-validation
+agents (POPPER, Huang et al., ICML 2025): the LLM translates, code runs the test, statistics decide, because LLM
+judgments alone are too liberal. A statement that fits no form is recorded as not checkable; the share of such
+statements is measured (`verdict_inconclusive` with `checkable` false).
 
 Missing or unreliable evidence gives `inconclusive`, never `contradicted`. A verdict says whether the team's current
 results agree, not whether a statement is true. Scaling: values are indexed by entity and feature groups are kept as
@@ -345,4 +353,5 @@ python tests/test_pgmem_flowcept.py     # Flowcept online channel and post-execu
 References: [3] Mnemo (Cuadros et al., 2026); [4] CASCADE; [5] Magnolia; [7] Liu et al., lifelong materials agents;
 [9] Pouchard et al., prescriptive provenance for streaming analysis of workflows at scale (Chimbuko); Souza et al.,
 LLM agents for interactive workflow provenance (SC Workshops 2025) and PROV-AGENT (e-Science 2025); Iglewicz and
-Hoaglin, How to detect and handle outliers (1993). Numbers follow the paper's bibliography.
+Hoaglin, How to detect and handle outliers (1993); Huang et al., Automated hypothesis validation with agentic
+sequential falsifications (POPPER, ICML 2025). Numbers follow the paper's bibliography.

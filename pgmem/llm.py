@@ -43,13 +43,15 @@ Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "preconditions
 "expected_outcome": "...", "limitations": "...", "justified_by": ["<fact id>", ...]}""")
 
 EXTRACT_CLAIM = _fill("""You turn one scientific statement about the <<QUANTITY>> of <<ENTITIES>> into a structured
-claim that can be checked against measured values (in <<UNIT>>). Use exactly one of these forms, or "none" if the
-statement cannot be checked this way:
-{"form": "value", "entity": "<<<NOTATION>>>", "value": <number>}               the <<ENTITY>>'s value is about this
-{"form": "bound", "entity": "<<<NOTATION>>>", "relation": "above|below", "value": <number>}
-{"form": "comparison", "a": "<<<NOTATION>>>", "relation": "higher|lower", "b": "<<<NOTATION>>>"}   a's value is
-                                    higher/lower than b's
-{"form": "feature_effect", "feature": "<one of: <<FEATURE_NAMES>>>", "direction": "increases|decreases"}
+claim that can be checked against measured values (in <<UNIT>>). A subject is either one <<ENTITY>>, written in
+<<NOTATION>>, or the group of <<ENTITIES>> that have a <<FEATURE>>, written "feature:<name>" with a name from:
+<<FEATURE_NAMES>>. Use exactly one of these forms, or "none" if the statement cannot be checked this way:
+{"form": "value", "entity": "<<<NOTATION>>>", "value": <number>}        one <<ENTITY>>'s value is about this
+{"form": "bound", "entity": "<subject>", "relation": "above|below", "value": <number>}
+                                    the value of an <<ENTITY>>, or the mean value of a group, is above/below a number
+{"form": "comparison", "a": "<subject>", "relation": "higher|lower", "b": "<subject>"}
+                                    a's value (or mean value) is higher/lower than b's
+{"form": "feature_effect", "feature": "<name>", "direction": "increases|decreases"}
                                     <<ENTITIES>> with this <<FEATURE>> have higher/lower values than those without it
 {"form": "none"}
 Write each <<ENTITY>> exactly as in the statement or in the list of measured <<ENTITIES>>. Answer with the JSON
