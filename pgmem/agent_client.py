@@ -89,6 +89,7 @@ class MemoryClient:
         self._received: list[tuple[str, float]] = []   # guidance, facts, procedures received, not yet in an episode
         self._proposals: list[str] = []
         self._proposed_at: float | None = None
+        self._gated: list[str] = []             # nodes left out of the last context for their reliability
         self._recent_proposals: list[str] = []
         self._recent_failure_classes: set[str] = set()
 
@@ -266,8 +267,9 @@ class MemoryClient:
         xs = list(entities or []) + ([self.seed] if self.seed else []) + self._recent_proposals
         return retrieval.build_query(text, xs, self._recent_failure_classes)
 
-    def _retrieve(self, space: str, q: retrieval.Query, **kw) -> list:
-        return retrieval.retrieve(self.s, space, q, self.cfg.retrieval_limit, retrieval.CHANNELS, self.emb, **kw)
+    def _retrieve(self, space: str, q: retrieval.Query, gated: list | None = None, **kw) -> list:
+        return retrieval.retrieve(self.s, space, q, self.cfg.retrieval_limit, retrieval.CHANNELS, self.emb,
+                                  gated=gated, **kw)
 
     def _procedures(self, q: retrieval.Query) -> list[tuple[Node, str]]:
         return [(p, why) for p in self.s.all("S4", ("proc",)) if (why := retrieval.applicable(p, q, self.s))][
@@ -280,8 +282,8 @@ class MemoryClient:
     def _sections(self, node: str, q: retrieval.Query) -> tuple[list, dict, list]:
         """(sections as (title, nodes, line function), retrieved nodes with their channel ranks, items to mark as
         delivered)."""
-        d = lambda n: retrieval.describe(self.s, n)  # noqa: E731
-        hits, out, deliver = {}, [], []
+        d = lambda n: retrieval.describe(self.s, n, self.agent)  # noqa: E731
+        hits, out, deliver, self._gated = {}, [], [], []
         want = ROUTES.get(node, ())
 
         def take(name: str, found: list) -> list[Node]:
@@ -299,12 +301,12 @@ class MemoryClient:
             out.append(("Procedures that apply now (S4)", [p for p, _ in procs],
                         lambda p, why=dict((p.id, w) for p, w in procs): f"{d(p)} Applies because {why[p.id]}."))
         if "S4k" in want:
-            facts = take("S4k", self._retrieve("S4", q, types=("fact",), keep=lambda n: retrieval.active(self.s, n)))
+            facts = take("S4k", self._retrieve("S4", q, self._gated, types=("fact",)))
             deliver += facts
             out.append(("Established team knowledge (S4), checked against the results", facts, d))
         shown: set = set()
         if "S1r" in want:
-            rel = take("S1r", self._retrieve("S1", q, keep=lambda n: n.kind == "value"))
+            rel = take("S1r", self._retrieve("S1", q, self._gated, keep=lambda n: n.kind == "value"))
             shown |= {n.id for n in rel}
             out.append((f"Results on {DOMAIN.entities} related to the current task (S1)", rel, d))
         if "S1b" in want:
@@ -317,10 +319,11 @@ class MemoryClient:
             out.append(("Related episodes of the team (S2)",
                         retrieval.related_episodes(self.s, q, self.agent, self.cfg.retrieval_limit), d))
         if "S2team" in want:
-            team = take("S2team", self._retrieve("S2", q, types=("clm",), keep=lambda n: n.author != self.agent))
+            team = take("S2team", self._retrieve("S2", q, self._gated, types=("clm",),
+                                                 keep=lambda n: n.author != self.agent))
             out.append(("Related lessons of the team, with their verdicts (S2, S3)", team, d))
         if "S1f" in want:
-            fails = take("S1f", self._retrieve("S1", q, keep=lambda n: n.kind == "failed"))
+            fails = take("S1f", self._retrieve("S1", q, self._gated, keep=lambda n: n.kind == "failed"))
             out.append(("Failed computations related to the task (S1)", fails, d))
         return out, hits, deliver
 
@@ -339,28 +342,30 @@ class MemoryClient:
         self.s.emit("context", {"agent": self.agent, "iteration": self.iteration, "node": node,
                                 "entities": q.entities, "query": query[:200],
                                 "sections": {t: [n.id for n in ns] for t, ns, _ in sections if ns},
-                                "ranks": hits})
+                                "ranks": hits, "gated": self._gated,
+                                "chars": sum(len(p) for p in parts)})
         return ("\n\nSHARED MEMORY\n" + "\n\n".join(parts)) if parts else ""
 
     # ------------------------------------------------------------------ on demand
     def answer(self, question: str, entity: str | None = None) -> str:
-        """The query_memory tool: what every space holds about the question and the entity asked about, each node
-        labelled with its space and completed, with its Flowcept task."""
+        """The query_memory tool: what the memory holds about the question and the entity asked about (observations,
+        episodes and lessons, established knowledge; reliability-gated), each node labelled with its space and
+        completed, with its Flowcept task."""
         t0 = time.time()
         q = self.task_query(question, [entity] if entity else None)
         if entity and DOMAIN.valid(entity):     # the entity asked about, not the agent's other ones
             q = retrieval.build_query(question, [entity], self._recent_failure_classes)
-        lines, hits = [], {}
-        for sp in ("S1", "S2", "S3", "S4"):
-            keep = (lambda n: retrieval.active(self.s, n)) if sp == "S4" else None
-            for n, _, r in self._retrieve(sp, q, keep=keep):
+        lines, hits, gated = [], {}, []
+        for sp in ("S1", "S2", "S4"):
+            for n, _, r in self._retrieve(sp, q, gated):
                 hits[n.id] = r
                 task = retrieval.task_of(n)
-                lines.append(f"[{sp} {n.type} {n.id}] {retrieval.describe(self.s, n)}"
+                lines.append(f"[{sp} {n.type} {n.id}] {retrieval.describe(self.s, n, self.agent)}"
                              + (f" (Flowcept task {task})" if task else ""))
         self.s.emit("memory_query", {"agent": self.agent, "iteration": self.iteration, "entities": q.entities,
                                      "question": question[:300], "entity": entity, "ranks": hits,
-                                     "sections": {"answer": list(hits)}, "seconds": round(time.time() - t0, 3)})
+                                     "sections": {"answer": list(hits)}, "gated": gated,
+                                     "seconds": round(time.time() - t0, 3)})
         return "\n".join(lines) if lines else "The shared memory has nothing related to this question yet."
 
     def tool(self):

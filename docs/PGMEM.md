@@ -134,7 +134,7 @@ backed by measurements and a deterministic test, and keeps `PROMOTED_FROM` and `
 | `tool_calling` | S1: what the team already computed or saw fail (do not repeat); the `query_memory` tool |
 | `critique` | S2 the agent's own recent episodes with their lessons and S3 verdicts; S2 related episodes of the team (found through the graph: episodes that ran the task's entities or entities with their features); S2 related lessons of the team with their verdicts; S1 related failures |
 | `update` (re-plans each iteration) | S5 guidance received; S4 procedures that apply and established knowledge; S1 best results |
-| `query_memory` (on demand) | every space, each node labelled with its space |
+| `query_memory` (on demand) | S1, S2 and S4, reliability-gated, each node labelled with its space |
 
 A hypothesis of another agent never reaches `plan` as a fact: only what was promoted to S4 does. Guidance, facts and
 procedures shown are recorded as delivered (`delivered:{id}`), and the agent's next episode is `INFORMED_BY` them:
@@ -143,9 +143,20 @@ that is what it is assessed on.
 **Retrieval** (`pgmem/retrieval.py`) ranks the candidates of one space with three channels (BM25; embeddings on
 claims, facts, procedures and judgments; the graph around the task's entities: distance 1 for nodes about them, 2 for
 nodes about their features, 3 for nodes about other entities with those features) fused by Reciprocal Rank Fusion
-(k = 60, no tuned weights). No channel depends on the domain. **Completion** shows each node with what the other
-spaces say about it: an observation with its flag, a failure with its proposed explanation, a claim with its latest
-verdict, a fact with its support or its retraction, a procedure with its record.
+(k = 60, no tuned weights). No channel depends on the domain.
+
+**Reliability-gated retrieval.** Relevance ranks, reliability gates. A candidate the judgment layer invalidated is not
+shown, whatever its relevance: an observation flagged as unreliable (its conditions or the anomaly test), a lesson
+the results contradict or cannot support (a checked, inconclusive verdict), a withdrawn fact or procedure. Each
+exclusion is traceable to the judgment behind it, and to its observations and Flowcept tasks. LLMs are easily
+distracted by context they should not use (Shi et al., ICML 2023), so the judgments are not shown as warnings next to
+what they invalidate: S3 acts on what the agents see. Unlike retrieval that has a model estimate the quality of what
+it found (Corrective RAG, Self-RAG), reliability here is established by code against the measurements. **Completion**
+shows a node with what the other spaces say about it only where the agent has something to do with it: a failure
+with its proposed explanation, a lesson with the word of its verdict ("supported", "not verified") and, to the author
+of a contradicted lesson, the reason (it has to revise it), an episode as context → decision → outcome → lessons
+(another agent's episode with its reliable lessons only), a fact with the number of results it was verified on, a
+procedure with its record. The size of the memory sections and the nodes held back are logged with every context.
 
 ## 6. Verdicts
 

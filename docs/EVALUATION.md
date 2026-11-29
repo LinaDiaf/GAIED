@@ -58,7 +58,8 @@ Ground truth comes from Flowcept's provenance and the fault log, never from the 
 **Mechanism** (`full`): guidance delivered, applied and effective (assessments); facts promoted to S4 (failure
 boundaries, group statements) and withdrawn, time to the first; facts that reach a Flowcept task through the edges
 they rest on (traceability, expected 100 %); unreliable results the agents used in their LLM answers, found in
-Flowcept's records; LLM calls of the analysis agent, its share of the campaign time, the wait of its LLM tasks.
+Flowcept's records; relevant nodes held back as unreliable (reliability-gated retrieval) and the size of the memory
+sections; LLM calls of the analysis agent, its share of the campaign time, the wait of its LLM tasks.
 
 Details below the two tables: completion and best value (true values), failures and repeats, retrieval relevance by
 channel and node, memory use (`query_memory`), verdicts, procedures, diagnostic accuracy of the rules against the

@@ -12,10 +12,13 @@ on its own:
 The rankings are fused by Reciprocal Rank Fusion (score = sum over channels of 1 / (RRF_K + rank)): no weights to
 tune. No channel depends on the domain: what the graph knows of it (entities, features) comes from pgmem/domain.py.
 
-Retrieval is followed by completion: each node is shown with what the other spaces say about it (describe()): an
-observation with the analysis agent's flag, a failure with its proposed explanation, a claim with its latest
-verdict, an episode as context -> decision -> outcome -> lessons, a fact with its support and whether it was
-retracted, a procedure with its record. Episodes of the team are found through the graph (related_episodes): the
+Retrieval is reliability-gated: relevance ranks, reliability gates. A node the judgment layer invalidated (an
+observation flagged as unreliable, a lesson the results contradict or cannot support, a withdrawn fact or procedure)
+is not shown, rather than shown with a warning: an LLM is easily distracted by context it should not use. Completion
+then shows each node with what the other spaces say about it only where the agent has something to do with it
+(describe()): a failure with its proposed explanation, a lesson with the word of its verdict (and the reason, to the
+author of a contradicted one), an episode as context -> decision -> outcome -> lessons, a fact with its support, a
+procedure with its record. Episodes of the team are found through the graph (related_episodes): the
 episodes that RAN an observation of the task's entities or of entities with their features.
 """
 from __future__ import annotations
@@ -117,8 +120,11 @@ def graph_neighborhood(q: Query, cands: list[Node], store: MemoryStore) -> list[
 
 
 def retrieve(store: MemoryStore, space: str, q: Query, limit: int, channels: tuple, emb: Embedder | None = None,
-             types: tuple | None = None, keep=None, scan: int = 500) -> list[tuple[Node, float, dict]]:
-    """The `limit` best nodes of a space for the query: (node, fused score, rank in each channel)."""
+             types: tuple | None = None, keep=None, scan: int = 500, gated: list | None = None) \
+        -> list[tuple[Node, float, dict]]:
+    """The `limit` best nodes of a space for the query: (node, fused score, rank in each channel). Relevance ranks,
+    reliability gates: a node the judgment layer invalidated (reliable() is False) is not shown; the ids of those that
+    would have been are appended to `gated`."""
     cands = [n for n in store.recent(space, scan, types) if keep is None or keep(n)]
     if not cands:
         return []
@@ -136,8 +142,15 @@ def retrieve(store: MemoryStore, space: str, q: Query, limit: int, channels: tup
             fused[i] = fused.get(i, 0.0) + 1.0 / (RRF_K + r)
             ranks.setdefault(i, {})[ch] = r
     by_id = {n.id: n for n in cands}
-    best = sorted(fused, key=lambda i: (-fused[i], -by_id[i].created_at))[:limit]
-    return [(by_id[i], fused[i], ranks[i]) for i in best]
+    out = []
+    for i in sorted(fused, key=lambda i: (-fused[i], -by_id[i].created_at)):
+        if len(out) >= limit:
+            break
+        if reliable(store, by_id[i]):
+            out.append((by_id[i], fused[i], ranks[i]))
+        elif gated is not None:
+            gated.append(i)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- reading S4
@@ -198,6 +211,21 @@ def flag_of(store: MemoryStore, obs: Node) -> str | None:
     return (j.data.get("reason") or j.text) if j is not None else None
 
 
+def reliable(store: MemoryStore, n: Node) -> bool:
+    """Whether a node may be shown to the agents (reliability-gated retrieval): not an observation flagged as
+    unreliable, not a lesson the results contradict or cannot support (checked and inconclusive), not a withdrawn
+    fact or procedure. A lesson not checked yet, or of a form that cannot be checked, is shown as not verified."""
+    from .verification import latest_verdict
+    if n.type == "obs":
+        return n.kind == "failed" or flag_of(store, n) is None
+    if n.type == "clm":
+        v = latest_verdict(store, n.id)
+        return v is None or v.data["verdict"] == "supported" or not v.data.get("checkable")
+    if n.type in ("fact", "proc"):
+        return active(store, n)
+    return True
+
+
 def episode_outcome(store: MemoryStore, ep: Node) -> dict:
     """What an episode gave, read from the observations it RAN (S1), never stored in S2: what was computed or
     reused, what failed, the reliable values of its own computations, and whether its best value improved on the
@@ -236,20 +264,35 @@ def related_episodes(store: MemoryStore, q: Query, exclude_agent: str, limit: in
     return sorted(eps, key=lambda n: (dist[n.id], -n.created_at))[:limit]
 
 
-def _episode(store: MemoryStore, ep: Node) -> str:
-    """An episode as context -> decision -> outcome -> lessons."""
+def _verdict(store: MemoryStore, c: Node, own: bool) -> str:
+    """The verdict of a lesson in a few words; its reason only for the author of a contradicted lesson, who has to
+    revise it."""
     from .verification import latest_verdict
+    v = latest_verdict(store, c.id)
+    if v is None or not v.data.get("checkable"):
+        return "not verified"
+    if own and v.data["verdict"] == "contradicted":
+        return f"contradicted by the results: {v.data['reason']}"
+    return v.data["verdict"]
+
+
+def _episode(store: MemoryStore, ep: Node, viewer: str | None) -> str:
+    """An episode as context -> decision -> outcome -> lessons (for another agent, only its reliable lessons)."""
     out = episode_outcome(store, ep)
     told = [store.get(e["target"]) for e in store.graph.outgoing(ep.id, ["INFORMED_BY"])]
     told = [t.text[:90] for t in told if t is not None]
-    ran = [("reused " if o.id in out["reused_ids"] else "") + (f"{o.key} ({o.data['value']:.4g})" if o.kind == "value"
-                                                               else f"{o.key} (failed)") for o in out["observations"]]
+    def shown(o: Node) -> str:
+        if o.kind == "failed":
+            return f"{o.key} (failed)"
+        bad = own and flag_of(store, o)              # the agent's own result, judged unreliable: it must know
+        return f"{o.key} ({o.data['value']:.4g}" + (", unreliable)" if bad else ")")
+    own = viewer == ep.author
+    ran = [("reused " if o.id in out["reused_ids"] else "") + shown(o) for o in out["observations"]]
     lessons = []
     for e in store.graph.incoming(ep.id, ["STATED_IN"]):
         c = store.get(e["source"])
-        if c is not None:
-            v = latest_verdict(store, c.id)
-            lessons.append(f"\"{c.text[:120]}\" ({v.data['verdict'] if v else 'not checked yet'})")
+        if c is not None and (own or reliable(store, c)):
+            lessons.append(f"\"{c.text[:120]}\" ({_verdict(store, c, own)})")
     result = ("no reliable value" if out["best"] is None else
               f"best {out['best']:.4g} {DOMAIN.unit}".rstrip() + (", improved its best" if out["improved"]
                                                                    else ", did not improve its best"))
@@ -258,9 +301,9 @@ def _episode(store: MemoryStore, ep: Node) -> str:
             + (f"; lessons: {'; '.join(lessons)}" if lessons else ""))
 
 
-def describe(store: MemoryStore, n: Node) -> str:
-    """One line for a node, completed with what the other spaces say about it."""
-    from .verification import latest_verdict
+def describe(store: MemoryStore, n: Node, viewer: str | None = None) -> str:
+    """One line for a node, as an agent (`viewer`) sees it: completed with what the other spaces say about it only
+    where the agent has something to do with it (its own contradicted lessons, the explanation of a failure)."""
     if n.type == "obs":
         if n.kind == "failed":
             expl = [store.get(e["source"]) for e in store.graph.incoming(n.id, ["EXPLAINS"])]
@@ -270,15 +313,13 @@ def describe(store: MemoryStore, n: Node) -> str:
         why = flag_of(store, n)
         return n.text + (f" (WARNING, unreliable: {why})" if why else "")
     if n.type == "att":
-        return _episode(store, n)
+        return _episode(store, n, viewer)
     if n.type == "clm":
-        v = latest_verdict(store, n.id)
-        verdict = f"verdict: {v.data['verdict']} ({v.data['reason']})" if v else "not checked yet"
-        return (f"{n.text} [{n.author}, declared {n.data['epistemic_status']}; {verdict}"
-                + (f"; uncertain: {n.data['uncertainty']}" if n.data.get("uncertainty") else "") + "]")
+        return (f"{n.text} [{n.author}, declared {n.data['epistemic_status']}; "
+                f"{_verdict(store, n, n.author == viewer)}]")
     if n.type == "fact":
-        r = retracted(store, n.id)
-        return n.text + (f" [RETRACTED: {r.text}]" if r else f" [{n.data.get('support', '')}]")
+        return n.text + (f" [verified on {n.data['n']} results per group]" if n.data.get("n")
+                         else f" [{n.data.get('support', '')}]")
     if n.type == "proc":
         rec = record(store, n.id)
         d = n.data

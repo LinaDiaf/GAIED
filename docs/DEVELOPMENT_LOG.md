@@ -123,3 +123,12 @@ the guidance, facts and procedures the agent had received when it decided, RAN t
 reused (including those its own cache returned), its lessons STATED_IN it; its outcome (and whether it improved the
 agent's best) is read from S1, its reasoning stays in Flowcept. Assessments use INFORMED_BY instead of a delivery
 index. The critique node also shows the related episodes of the team, found through the graph.
+
+## Reliability-gated retrieval
+
+Judgments were shown as annotations next to every node (warnings on unreliable results, verdicts with their reasons
+on every lesson, retractions), which lengthens the prompts and puts in them context the agents should not use.
+Retrieval is now reliability-gated: what the judgment layer invalidated (flagged observations, contradicted or
+unsupportable lessons, withdrawn facts and procedures) is held back, and judgments are shown only where the agent has
+to act (its own contradicted lessons, with the reason). `query_memory` no longer lists raw judgments. Every context
+logs the nodes held back and the size of its memory sections.

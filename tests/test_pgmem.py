@@ -301,10 +301,31 @@ def test_routing_gives_each_node_the_spaces_it_needs():
     assert "Guidance" not in a2.context("update", "x")                   # delivered once (cursor)
 
 
+def test_retrieval_is_reliability_gated_and_judgments_are_shown_only_where_agents_act():
+    cfg, s, an = setup()
+    a1, a2 = client(s, cfg, "CCO#a1"), client(s, cfg, "CCO#a2")
+    value(a1, "CCCO", 3.0, {**COND, "converged": False})               # unreliable
+    value(a1, "OCCO", 9.4)
+    conclude(a1, [{"statement": "The ionization energy of OCCO is above 10", "epistemic_status": "observation"},
+                  {"statement": "The ionization energy of OCCO is above 9", "epistemic_status": "observation"},
+                  {"statement": "Exploring diols seems promising", "epistemic_status": "hypothesis"}])
+    drain(an)
+    hits = retrieval.retrieve(s, "S1", retrieval.build_query("CCCO OCCO", ["CCCO", "OCCO"]), 5, ("bm25", "graph"),
+                              gated=(held := []))
+    assert [n.key for n, _, _ in hits] == ["OCCO"] and len(held) == 1      # the unreliable value is held back
+    team = a2.context("critique", "OCCO")
+    assert "above 10" not in team and "above 9" in team and "(supported)" in team
+    assert "Exploring diols seems promising" in team and "not verified" in team
+    own = a1.context("critique", "OCCO")
+    assert "contradicted by the results: measured 9.400 eV" in own        # its author must revise it
+    ev = [e for e in s.events() if e["event"] == "context"][-2]["payload"]
+    assert ev["gated"] and ev["chars"] > 0
+
+
 def test_on_demand_answer_reads_every_space_and_is_logged():
     cfg, s, _, _ = cf3_memory(3)
     text = client(s, cfg, "CCO#a2").answer("Have similar molecules failed?", "CCC(F)(F)F")
-    assert "[S1 obs" in text and "[S4 fact" in text and "Flowcept task" in text
+    assert "[S1 obs" in text and "[S4 fact" in text and "Flowcept task" in text and "[S3" not in text
     ev = [e for e in s.events() if e["event"] == "memory_query"][-1]["payload"]
     assert ev["entities"] == ["CCC(F)(F)F"] and ev["ranks"]
 

@@ -415,6 +415,10 @@ def retrieval_metrics(events: list, x: Export) -> dict:
                                               if ret else None)
         for ch in CHANNELS:
             out[f"retrieved_{name}_by_{ch}"] = sum(1 for p in evs for r in p.get("ranks", {}).values() if ch in r)
+    out["gated_unreliable"] = sum(len(e["payload"].get("gated") or []) for e in events
+                                  if e["event"] in ("context", "memory_query"))
+    ctx = [e["payload"].get("chars") for e in events if e["event"] == "context" and e["payload"].get("chars")]
+    out["memory_section_chars"] = round(sum(ctx) / len(ctx)) if ctx else None
     by_node = Counter(e["payload"].get("node") for e in events if e["event"] == "context"
                       and e["payload"].get("sections"))
     for node in ("plan", "critique", "update"):
@@ -522,6 +526,7 @@ MECHANISM_COLUMNS = [
     ("facts withdrawn", "facts_withdrawn"), ("first fact (s)", "first_consolidation_after_s"),
     ("facts traced to Flowcept tasks", "fact_traceability"), ("observations traced", "traceability"),
     ("unreliable results used by agents (provenance)", "unreliable_results_used"),
+    ("relevant nodes held back as unreliable", "gated_unreliable"), ("memory section size (chars)", "memory_section_chars"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("analysis time share", "analysis_time_share"),
     ("LLM task wait (s)", "analysis_task_wait_s"),
 ]
