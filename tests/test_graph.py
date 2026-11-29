@@ -1,6 +1,6 @@
 """
 Tests of the graph of relations (pgmem/graph.py) on a real Redis server: creation, lookup in both directions,
-traversal across the spaces, filtering, duplicates, the invariants, deletion. Run: python tests/test_graph.py
+traversal across the spaces, filtering, duplicates, the invariants. Run: python tests/test_graph.py
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import traceback
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 os.environ.setdefault("PGMEM_DOMAIN", "domains.chemistry")   # the GAIED case study
 
-from pgmem.schema import ANALYST, CODE, claim, fact, judgment, observation, procedure  # noqa: E402
+from pgmem.schema import ANALYST, CODE, claim, fact, guidance, judgment, observation, procedure  # noqa: E402
 from pgmem.store import MemoryStore  # noqa: E402
 
 HOST, PORT = os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379"))
@@ -24,19 +24,20 @@ def store() -> MemoryStore:
 
 
 def chain(s: MemoryStore):
-    """observation <- statement (cited) <- fact (promoted) <- procedure (justified), and a failure the procedure's
-    boundary was promoted from: r, k, f, p are the observation, the claim, the failure and the procedure."""
+    """observation <- statement (cited) <- fact (promoted) <- guidance (applies), and a failure <- boundary <- procedure:
+    r, k, f, p are the observation, the claim, the failure and the procedure."""
     r = s.add(observation("CC#N", "CC#N", 12.0, None, "", COND, "a1", 0, {"task_id": "t1"}))
     f = s.add(observation("NCC#N", "NCC#N", None, "scf_not_converged", "SCF not converged", {}, "a1", 0, {}))
     k = s.add(claim("Nitriles have a high ionization energy", "hypothesis", "a1", 0))
     b = s.add(fact("failure_boundary", "scf|nitrile", "Nitriles fail", {}))
     e = s.add(fact("feature_effect", "nitrile|increases", "Nitriles are high", {}))
     p = s.add(procedure("proc|scf|nitrile", "Avoid nitriles", "t", "a", "e", "l", "scf_not_converged", "nitrile"))
+    g = s.add(guidance("Avoid nitriles", "technical_failure", "observation", "*", {}))
     s.link(k, r, "SUPPORTED_BY", "a1", "llm")
     s.link(e, k, "PROMOTED_FROM", ANALYST)
     s.link(b, f, "PROMOTED_FROM", ANALYST)
-    s.link(p, e, "JUSTIFIED_BY", ANALYST, "llm")
     s.link(p, b, "DERIVED_FROM", ANALYST)
+    s.link(g, e, "APPLIES", ANALYST)
     return r, k, f, p
 
 
@@ -44,7 +45,7 @@ def test_edges_are_found_from_both_ends_and_filtered_by_type():
     s = store()
     r, k, f, p = chain(s)
     out = s.graph.outgoing(p)
-    assert {e["type"] for e in out} == {"JUSTIFIED_BY", "DERIVED_FROM"}
+    assert {e["type"] for e in out} == {"DERIVED_FROM"}
     assert len(s.graph.incoming(k)) == 1 and s.graph.incoming(k)[0]["type"] == "PROMOTED_FROM"
     assert len(s.graph.outgoing(p, ["DERIVED_FROM"])) == 1
     both = {other for _, other in s.graph.neighbors(k, "both")}
@@ -57,8 +58,9 @@ def test_multi_hop_traversal_is_bounded_and_keeps_the_path():
     s = store()
     r, k, f, p = chain(s)
     reach = {x.node: x for x in s.graph.dependents(r)}
-    assert k in reach and p in reach and reach[p].depth == 3
-    assert [e["type"] for e in reach[p].path] == ["SUPPORTED_BY", "PROMOTED_FROM", "JUSTIFIED_BY"]
+    g = next(x for x in reach if x.startswith("gd:"))
+    assert k in reach and reach[g].depth == 3
+    assert [e["type"] for e in reach[g].path] == ["SUPPORTED_BY", "PROMOTED_FROM", "APPLIES"]
     assert {x.node for x in s.graph.dependents(r, max_depth=1)} == {k}
     assert p in {x.node for x in s.graph.dependents(f)}
     assert len(s.graph.traverse(p, "both", None, 3, max_nodes=1)) == 1
@@ -92,23 +94,13 @@ def test_missing_nodes_wrong_types_and_unknown_relations_are_refused():
                       ((r, k, "SUPPORTED_BY", CODE), ValueError),        # an observation does not rest on a claim
                       ((k, r, "LIKES", "a1"), ValueError),
                       ((k, r, "SUPPORTED_BY", "a1", "guess"), ValueError),
-                      ((k, r, "CONTRADICTED_BY", "a2"), PermissionError)]:   # only the claim's author
+                      ((k, r, "CONTRADICTED_BY", "a1"), ValueError),     # only a verdict cites against
+                      ((k, r, "SUPPORTED_BY", "a2", "deterministic"), PermissionError)]:   # only the author
         try:
             s.link(*args)
             raise AssertionError(f"accepted {args}")
         except exc:
             pass
-
-
-def test_deletion_leaves_consistent_indexes():
-    s = store()
-    r, k, _, p = chain(s)
-    e = s.graph.outgoing(k)[0]
-    assert s.graph.remove(e["id"]) and not s.graph.remove(e["id"])
-    assert s.graph.outgoing(k) == [] and all(x["source"] != k for x in s.graph.incoming(r))
-    assert s.graph.find(k, "SUPPORTED_BY", r, "llm") is None and e["id"] not in {x["id"] for x in s.graph.all()}
-    _, created = s.link(k, r, "SUPPORTED_BY", "a1", "llm")                  # can be created again
-    assert created
 
 
 def test_entity_nodes_carry_their_specific_features():

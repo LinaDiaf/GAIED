@@ -5,7 +5,7 @@ answers; each space has a single writer, its own node types, its own life cycle 
   S1 observations   What happened?                   written by code only (the tool wrapper, from the computation)
      obs            one computation: entity, outcome (a value or a failure class), conditions, Flowcept task
   S2 experiences    What did the agents do and say?  written by each scientific agent, for itself
-     att            one iteration: plan and conclusion excerpts, proposals, what was known when proposing
+     att            one iteration: what the agent proposed and when, the values it reused
      clm            one statement of an agent, with the epistemic status it declares (a candidate, never a fact)
   S3 judgments      What does the analysis agent conclude about it?   written by the analysis agent
      jdg            kind diagnosis | verdict | assessment | explanation | retraction (append-only)
@@ -32,8 +32,6 @@ from .domain import DOMAIN
 
 SPACES = ("S1", "S2", "S3", "S4", "S5")
 TYPES = {"obs": "S1", "att": "S2", "clm": "S2", "jdg": "S3", "fact": "S4", "proc": "S4", "gd": "S5"}
-SPACE_TYPES = {s: tuple(t for t, sp in TYPES.items() if sp == s) for s in SPACES}
-LEVEL = {"ent": 0, "feat": 0, "S1": 1, "S2": 2, "S3": 3, "S4": 4, "S5": 5}
 EPISTEMIC_STATUS = ("observation", "hypothesis", "explanation")
 JUDGMENT_KINDS = ("diagnosis", "verdict", "assessment", "explanation", "retraction")
 FACT_KINDS = ("feature_effect", "group_statement", "failure_boundary")
@@ -45,10 +43,6 @@ CODE = "code"
 
 def node_type(node_id: str) -> str:
     return node_id.split(":", 1)[0]
-
-
-def space_of(node_id: str) -> str | None:
-    return TYPES.get(node_type(node_id))
 
 
 def now() -> float:
@@ -117,24 +111,21 @@ def observation(entity: str, spelling: str, value: float | None, failure_class: 
 
 
 # ============================================================================== S2 experiences
-def attempt(agent: str, iteration: int, proposed: list[str], proposed_at: float | None, known: list[str],
-            failed: list[str], reused: list[str], plan_excerpt: str, conclusion_excerpt: str,
+def attempt(agent: str, iteration: int, proposed: list[str], proposed_at: float | None, reused: list[str],
             prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
-    """One iteration of an agent, as the agent lived it: what it planned, proposed and concluded, and what the
-    memory already held about its proposals when it made them. Its outcome is not stored: it is read from the
-    observations it RAN (no copy of S1)."""
+    """One iteration of an agent: what it proposed and when, and the values it reused. Its outcome is read from the
+    observations it RAN (no copy of S1); its plan and conclusions are in Flowcept, in the records of its LLM calls,
+    where the analysis agent reads them (no copy of the provenance)."""
     return Node("att", f"{agent}, iteration {iteration}: {len(proposed)} proposed, {len(reused)} reused",
                 agent, key=agent,
-                data={"iteration": iteration, "proposed": proposed, "proposed_at": proposed_at, "known": known,
-                      "failed": failed, "reused": reused, "plan_excerpt": plan_excerpt,
-                      "conclusion_excerpt": conclusion_excerpt},
+                data={"iteration": iteration, "proposed": proposed, "proposed_at": proposed_at, "reused": reused},
                 prov=prov or [], campaign_id=campaign_id)
 
 
 def claim(statement: str, epistemic_status: str, agent: str, iteration: int, scope: str = "",
           uncertainty: str = "", prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
-    """A statement of an agent. The evidence it cites are edges of origin llm (SUPPORTED_BY, CONTRADICTED_BY,
-    EXPLAINS); whether the results agree is a verdict in S3, never a field of the claim."""
+    """A statement of an agent. The results it cites in support are SUPPORTED_BY edges of origin llm; whether the
+    results agree is a verdict in S3, never a field of the claim."""
     return Node("clm", statement, agent, key=f"{agent}|{iteration}",
                 data={"epistemic_status": _status(epistemic_status), "scope": scope, "uncertainty": uncertainty,
                       "iteration": iteration},

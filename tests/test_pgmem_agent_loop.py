@@ -58,7 +58,7 @@ async def run_agent(seed: str, iterations: int):
 def main() -> int:
     ns = f"loop-{time.time_ns()}"
     os.environ.update({"PGMEM_MODE": "full", "PGMEM_NAMESPACE": ns, "LLM_PROVIDER": "scripted",
-                       "OLLAMA_MODEL": "scripted", "N_XTB_WORKERS": "1", "PGMEM_PROVENANCE": "none",
+                       "OLLAMA_MODEL": "scripted", "N_XTB_WORKERS": "1",
                        "PGMEM_PROMOTION_K": "2"})       # the scripted pool has two invalid SMILES
     install_xtb_stub()
     from pgmem.analyzer import Analyzer
@@ -83,7 +83,6 @@ def main() -> int:
     stop.set()
     th.join(timeout=5)
     an.step(block_ms=10, retry_idle_ms=0)
-    report = an.post_execution()
     dt = time.time() - t0
 
     obs, s2 = store.all("S1"), store.all("S2")
@@ -141,7 +140,8 @@ def main() -> int:
     finally:
         os.environ.pop("SCRIPTED_PROPOSALS")
         MemoryStore.connect(cfg.redis_host, cfg.redis_port, ns3).reset()
-    print(f"two agents x 3 iterations in {dt:.1f} s; spaces {report['spaces']}; guidance {report['guidance']}")
+    print(f"two agents x 3 iterations in {dt:.1f} s; spaces " + ", ".join(f"{sp}={store.count(sp)}"
+                                                                         for sp in ("S1", "S2", "S3", "S4", "S5")))
     for j in store.all("S3"):
         if j.kind != "verdict":
             print(f"   S3 {j.kind} [{j.data['rule']}] {j.text[:110]}")

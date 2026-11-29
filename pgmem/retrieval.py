@@ -4,7 +4,7 @@ node: pgmem/agent_client.py) and for the questions they ask themselves (query_me
 
 A query is the current task: its text, the entities it is about (named in the text, the agent's seed and recent
 proposals) and the failure classes the agent met recently. Three channels rank the candidate nodes of a space, each
-on its own (PGMEM_CHANNELS):
+on its own:
   bm25      keyword search (BM25) over the nodes' words: exact identifiers, names, error classes
   semantic  embeddings (pgmem/embeddings.py), on the natural-language nodes (claims, facts, procedures)
   graph     the graph around the task's entities: nodes ABOUT one of them (distance 1), ABOUT one of their features
@@ -28,6 +28,7 @@ from .embeddings import Embedder, cosine
 from .schema import Node, entity_node, feature_node
 from .store import MemoryStore
 
+CHANNELS = ("bm25", "semantic", "graph")
 RRF_K = 60                      # the usual constant of Reciprocal Rank Fusion
 CHANNEL_DEPTH = 20              # nodes each channel contributes to the fusion
 SEMANTIC_TYPES = ("clm", "fact", "proc", "jdg")

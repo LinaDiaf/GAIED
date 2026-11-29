@@ -37,10 +37,9 @@ Answer with ONLY a JSON object: {"explanation": "...", "advice": "..."}""")
 DRAFT_PROCEDURE = _fill("""From several failed computations of a <<WORKFLOW>> that show the same pattern, write one
 reusable procedure for future agents. The agents only choose which <<ENTITIES>> to compute (they cannot change the
 computation method or its settings), so the actions are about the <<ENTITIES>> to propose or avoid. Be specific;
-state its limits. The team's established knowledge related to the pattern is listed with ids: give the ids of the facts that
-justify the procedure, if any.
-Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "preconditions": "...", "actions": "...",
-"expected_outcome": "...", "limitations": "...", "justified_by": ["<fact id>", ...]}""")
+state its limits.
+Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "actions": "...", "expected_outcome": "...",
+"limitations": "..."}""")
 
 EXTRACT_CLAIM = _fill("""You turn one scientific statement about the <<QUANTITY>> of <<ENTITIES>> into a structured
 claim that can be checked against measured values (in <<UNIT>>). A subject is either one <<ENTITY>>, written in
@@ -82,7 +81,6 @@ def parse_json(text: str) -> dict:
 class AnalysisLLM:
     def __init__(self, provider: str | None = None) -> None:
         self.provider = (provider or os.environ.get("LLM_PROVIDER", "ollama")).lower()
-        self.calls = 0
         self._client = None
 
     def _real(self):
@@ -92,7 +90,6 @@ class AnalysisLLM:
         return self._client
 
     def ask(self, system: str, user: str) -> str:
-        self.calls += 1
         if self.provider == "scripted":
             return scripted(system, user)
         from langchain.messages import HumanMessage, SystemMessage
@@ -126,9 +123,7 @@ def scripted(system: str, user: str) -> str:
     if system == DRAFT_PROCEDURE:
         return json.dumps({"text": "Avoid entities that repeatedly fail with this error class.",
                            "trigger": "a proposed entity resembles entities that failed with this error class",
-                           "preconditions": "the error class has been observed at least twice",
                            "actions": "replace the entity by one without the shared feature",
                            "expected_outcome": "no new failure of this class",
-                           "limitations": "based only on the failures observed in this memory",
-                           "justified_by": re.findall(r"\[(fact:[0-9a-f]+)\]", user)[:1]})
+                           "limitations": "based only on the failures observed in this memory"})
     return "{}"

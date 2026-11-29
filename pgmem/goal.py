@@ -1,23 +1,13 @@
 """
 The campaign goal kept in a memory, for the analysis agent, and what "better" means for a result.
 
-The goal is a text ("find molecules with high ionization energy", PGMEM_GOAL): it starts the prompts of the analysis
-agent's explanations, procedures and advice, and the plans of the agents are read against it (goal drift). The
-agents themselves receive their goal from GAIED's own prompt, not from the memory: keep both the same.
-
-"Better" is defined in one place, `score`: the campaign maximizes the measured quantity. Another objective changes
-this function only.
-
-    python -m pgmem.goal                       print the goal of a memory
-    python -m pgmem.goal set "find molecules with high ionization energy"
-
-Namespace: --namespace or PGMEM_NAMESPACE (default "default"). A goal set before the campaign starts is kept: the
-agents and the analysis agent write PGMEM_GOAL only when the memory has none. The goal is fixed for a campaign.
+The goal is a text (PGMEM_GOAL, else the domain's default goal): it starts the prompts of the analysis agent's
+explanations and procedures, and the agents' plans are read against it (goal drift). The agents themselves receive
+their goal from GAIED's own prompt, not from the memory: keep both the same. "Better" is defined in one place,
+`score`: the campaign maximizes the measured quantity; another objective changes this function only.
 """
 from __future__ import annotations
 
-import argparse
-import os
 import re
 
 
@@ -56,23 +46,3 @@ def quoted_in(quote: str, text: str) -> bool:
             return False
         start = i + len(p) + 1
     return True
-
-
-def main(argv: list[str] | None = None) -> None:
-    from .store import MemoryStore
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", choices=["show", "set"], default="show")
-    ap.add_argument("text", nargs="?")
-    ap.add_argument("--namespace", default=os.environ.get("PGMEM_NAMESPACE", "default"))
-    a = ap.parse_args(argv)
-    s = MemoryStore.connect(os.environ.get("REDIS_HOST", "localhost"), int(os.environ.get("REDIS_PORT", "6379")),
-                            a.namespace)
-    if a.command == "set":
-        if not a.text:
-            ap.error("set needs the goal text")
-        s.update_goal(a.text)
-    print(s.goal_text() or f"namespace {a.namespace}: no goal recorded")
-
-
-if __name__ == "__main__":
-    main()

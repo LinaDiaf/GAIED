@@ -40,8 +40,8 @@ implementation of the domain interface (`domains/chemistry.py`).
 | Space | Question | Writer | Nodes | Life cycle | Read by |
 |---|---|---|---|---|---|
 | S1 observations | What happened? | code (the tool wrapper) | `obs`: entity, outcome (a value or a failure class), conditions, agent, iteration, Flowcept task | immutable; a repeated identical computation is merged (its task appended) | the tool (reuse, lock), `tool_calling`, `plan`, `update`, the analysis agent |
-| S2 experiences | What did the agents do and say? | each agent, for itself | `att`: plan and conclusion excerpts, proposals, what was known when proposing; `clm`: a statement with its declared epistemic status, scope, uncertainty, cited evidence | immutable; claims are candidates | `critique`, the analysis agent |
-| S3 judgments | What does the analysis agent conclude? | analysis agent | `jdg` of kind diagnosis, verdict, assessment, explanation, retraction | append-only: a new verdict supersedes the previous one | `critique` (verdicts on statements), completion of every node |
+| S2 experiences | What did the agents do and say? | each agent, for itself | `att`: proposals and their time, reused values, a reference to the iteration's `conclude` LLM call; `clm`: a statement with its declared epistemic status, scope, uncertainty, the results it cites in support | immutable; claims are candidates | `critique`, the analysis agent |
+| S3 judgments | What does the analysis agent conclude? | analysis agent | `jdg` of kind diagnosis, verdict, assessment, explanation, retraction | append-only: a new verdict on a claim records the previous one | `critique` (verdicts on statements), completion of every node |
 | S4 consolidated | What does the team know and know how to do? | analysis agent, by promotion only | `fact` (feature effect, failure boundary), `proc` (procedure for a failure class and feature) | promoted, then possibly withdrawn by a retraction (S3) | `plan`, `update` |
 | S5 guidance | What should an agent do now? | analysis agent | `gd`: message, target agent or all, problem type, machine-checkable expectation | delivered once per agent (inbox cursor), then assessed (S3) | `update` |
 
@@ -56,21 +56,20 @@ Two reliability axes stay independent: the **epistemic status** an author declar
 
 ## 3. The graph and its invariants
 
-Thirteen typed relations, in five families (`pgmem/graph.py`):
+Eleven typed relations, in five families (`pgmem/graph.py`), each read by at least one mechanism:
 
 | Family | Relation | Source → target |
 |---|---|---|
 | association | `ABOUT` | obs, clm, jdg, fact, proc → entity or feature |
 | | `HAS_FEATURE` | entity → feature (from the domain) |
 | | `RAN` | attempt → the observations of its iteration |
-| evidence | `SUPPORTED_BY`, `CONTRADICTED_BY` | claim (cited by its author, origin llm), verdict and fact (checked, deterministic) → observation |
-| | `EXPLAINS` | claim, judgment → observation or claim it proposes to explain |
+| evidence | `SUPPORTED_BY` | claim (cited by its author, origin llm), verdict and fact (checked, deterministic) → observation |
+| | `CONTRADICTED_BY` | verdict (checked) → observation |
+| | `EXPLAINS` | explanation (judgment) → the failed observations it proposes to explain |
 | judgment | `JUDGES` | judgment → what it is about (claim, observation, attempt, fact, procedure, guidance) |
 | | `BASED_ON` | judgment → what it rests on |
-| | `SUPERSEDES` | verdict → the earlier verdict on the same claim |
 | consolidation | `PROMOTED_FROM` | fact → the claim, verdict, diagnosis and observations it was promoted from |
 | | `DERIVED_FROM` | procedure → its failure boundary |
-| | `JUSTIFIED_BY` | procedure → a fact that justifies it (proposed by the LLM) |
 | prescription | `APPLIES` | guidance → the judgment, fact or procedure it applies |
 
 Invariants, checked at every edge creation (`MemoryStore.link`): **ownership** (an edge is written by the writer of
@@ -81,7 +80,7 @@ justification); only deterministic evidence counts in a verdict. The citations a
 the evidence the code finds sits on the verdict (S3): declared and checked evidence are never mixed.
 
 What rests on a node (impact analysis) is reached by following the `IMPACT` relations backwards (`SUPPORTED_BY`,
-`BASED_ON`, `PROMOTED_FROM`, `DERIVED_FROM`, `JUSTIFIED_BY`, `APPLIES`), up to `PGMEM_ANALYSIS_DEPTH`: an unreliable
+`BASED_ON`, `PROMOTED_FROM`, `DERIVED_FROM`, `APPLIES`), up to 3 steps: an unreliable
 observation reaches the claims that cite it, the verdicts that used it, the facts promoted from them, the procedures
 they justify and the guidance that applies them.
 
@@ -116,7 +115,7 @@ backed by measurements and a deterministic test, and keeps `PROMOTED_FROM` and `
 
 ## 5. Reading the memory
 
-**Routing.** Each LangGraph node reads the spaces its task needs (`PGMEM_ROUTING`; off in the ablation):
+**Routing.** Each LangGraph node reads the spaces its task needs:
 
 | Node | Sections |
 |---|---|
@@ -164,42 +163,44 @@ effects), and a verdict node is written only when the verdict changes.
 
 ## 7. The analysis agent
 
-An online consumer (`pgmem/analyzer.py`) of the S1 and S2 topics and of Flowcept's stream, in the spirit of the
-Flowcept provenance agent (a context manager subscribed to the streaming hub with a bounded buffer of recent
-records) and of prescriptive provenance [9] (streaming anomaly detection that stores provenance only for what it
-detects). It has four functions, in this priority:
+An online consumer (`pgmem/analyzer.py`) of two sources: the memory (the S1 and S2 topics) and Flowcept's provenance
+stream (the records of the agents' LLM calls, on the channel GAIED's deployment calls "interception"). It follows
+the Flowcept provenance agent (a context manager subscribed to the streaming hub, with bounded state), PROV-AGENT
+(agent decisions linked to their downstream outcomes) and prescriptive provenance [9] (anomaly detection on a stream,
+provenance kept only for what is detected). The memory says what was computed and what the agents stated; the
+provenance says what the agents read and wrote in each LLM call, which the memory does not copy (it keeps references
+to the calls). The agent uses the provenance for two things the memory cannot see:
+
+- **intent**: the plan (`plan`, `update` nodes) and the conclusions (`conclude` node) of each agent, read from its LLM
+  calls, are checked against the campaign goal (goal drift);
+- **consumption**: an agent whose LLM answer uses a result the memory holds as unreliable (often its own result, which
+  GAIED shows it without any warning) is asked to reassess what it concluded from it.
+
+Four functions, in this priority:
 
 | Function | Input | Rule (deterministic unless stated) | Output |
 |---|---|---|---|
-| monitor | S1 value | data quality from the domain (e.g. optimization not converged) | diagnosis; value left out; authors of what rests on it asked to reassess |
+| monitor | S1 value | data quality from the domain (e.g. optimization not converged) | diagnosis; value left out; authors of claims resting on it asked to reassess |
 | | S1 value | anomalous value: modified z-score \|0.6745 (x - median) / MAD\| >= 3.5 against the last 200 reliable values (Iglewicz and Hoaglin), after 8 values | diagnosis (hypothesis); value left out until confirmed |
-| | S1 (merge) and Flowcept | redundant computation of an entity | diagnosis |
 | | S1 failure | cause confirmed by the domain's deterministic check (RDKit cannot read the SMILES) | explanation |
 | | S1 failure | 2 entities with a feature failed with the same class, more failures than successes | diagnosis; guidance to every agent (avoid the feature); explanation by the LLM |
-| | S2 attempt | proposals of what S1 already held when the agent proposed | diagnosis (inefficient exploration) |
 | | S2 attempt | the agent's last 3 scored iterations each worse than the one before | diagnosis (moving away from the goal) |
 | | S2 claim | a statement citing an unreliable observation | diagnosis; guidance to its author |
-| | Flowcept | LLM calls per node and their latency, calls without tool calls, task errors | telemetry counters |
+| | provenance | an agent's LLM answer uses an unreliable result | diagnosis referring to the LLM call; guidance to the agent |
 | judge | S2 claim | the verdict (LLM gives the form, code decides) | verdict; guidance to the author when contradicted |
 | | S2 attempt | assessment of the guidance and procedures the agent received before proposing: applied (no proposal of what it warns against; no restated or re-cited statement), effective (no new failure of the class, no recomputation) | assessment |
-| | S2 attempt | goal drift: the LLM reads the plan and conclusions against the goal; kept only when the sentence it quotes is in the agent's text | diagnosis (hypothesis); guidance to the agent; the reminder assessed on the next iteration |
+| | S2 attempt + provenance | goal drift: the LLM reads the agent's plan and conclusions (from Flowcept) against the goal; kept only when the sentence it quotes is in the agent's text | diagnosis (hypothesis) referring to the LLM calls; guidance to the agent; the reminder assessed on the next iteration |
 | consolidate | judgments | promotion with k results (section 4); retraction | fact, procedure (LLM draft), retraction; every agent told of a withdrawal |
 | prescribe | all of the above | guidance only where an agent can act, each with a machine-checkable expectation | S5 |
 
 Scaling: each event costs O(1) Redis operations (counters and sets per feature and failure class, an index of the
-first reliable value per entity, sufficient statistics per feature, a bounded window of values, an inbox per agent);
-no rule scans a space. The LLM is used only to interpret (claim forms, explanations, procedure drafts, the goal check);
-its tasks go to a queue deduplicated by key and served only when no event waits, so its cost grows with the number
-of distinct patterns, statements and attempts, never with the number of events, and a slow or unavailable LLM never
-delays a deterministic finding. Events are acknowledged once processed (Redis consumer groups, idempotent handlers);
-a failed event stays pending and is retried.
-
-Removed from the previous version, and why: the generic "two iterations without improvement" advice (an LLM
-suggestion with no checkable expectation), the guidance on redundant computations and on repeated proposals (the
-agents already see the list of what was computed; the judgment is kept for the evaluation), the procedure pushed as
-guidance (procedures are read from S4 by the nodes that need them), the `task_error` and `repeated_failure`
-diagnoses (they restated failures already in S1), and the chemical similarity channel (domain-specific; the graph
-reaches related entities through shared features).
+first reliable value per entity, sufficient statistics per feature, a bounded window of values, the latest plan and
+conclusions per agent, an inbox per agent); no rule scans a space. The LLM is used only to interpret (claim forms,
+explanations, procedure drafts, the goal check); its tasks go to a queue deduplicated by key and served only when no
+event waits, so its cost grows with the number of distinct patterns, statements and attempts, never with the number of
+events, and a slow or unavailable LLM never delays a deterministic finding. A goal check waits up to two minutes for
+the provenance of its iteration, then is skipped (counted). Events are acknowledged once processed (Redis consumer
+groups, idempotent handlers); a failed event stays pending and is retried.
 
 ## Domain
 
@@ -213,7 +214,7 @@ Everything it must know about a science goes through `pgmem/domain.py`, chosen b
 | features | `features(x)`, `feature_names` (closed vocabulary) | feature nodes, the graph channel, failure boundaries, procedures, feature effects |
 | measurement | `quantity`, `unit`, `value_tolerance`, `comparison_margin`, `data_quality_issues` | observations, verdicts, unreliable results |
 | failures | `failure_class(message)`, `invalid_class`, `confirm_cause` | failed observations, confirmed causes, assessments |
-| provenance | `computation` (Flowcept activity), `entity_of(record)` | redundant computations, downstream tasks |
+| provenance | `computation` (Flowcept activity), `entity_of(record)` | the activity of each observation's task reference; the evaluation's reading of Flowcept records |
 | words | `workflow`, `entity(ies)`, `notation`, `feature`, `with_feature(f)`, `default_goal` | the analysis agent's prompts, messages, the agents' KNOWLEDGE block |
 
 Without `PGMEM_DOMAIN`, the base `Domain` is used: entities are opaque identifiers without features. Results,
@@ -295,23 +296,13 @@ analyzer:...                                      the analysis agent's working s
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PGMEM_MODE` | `off` | `off`, `basic` (observations shared, lock), `structured` (S1, S2 written and read), `full` (+ the analysis agent: S3-S5) |
+| `PGMEM_MODE` | `off` | `off` (original GAIED), `basic` (observations shared and the lock: a plain shared cache), `full` (the five spaces and the analysis agent) |
 | `PGMEM_NAMESPACE` | `default` | memory namespace (a new one per experiment) |
 | `PGMEM_DOMAIN` | unset (compose and evaluation: `domains.chemistry`) | the module of the domain (`pgmem/domain.py`) |
 | `PGMEM_GOAL` | the domain's `default_goal` | the campaign goal, written in the memory if it has none |
-| `PGMEM_ROUTING` | `true` | each node reads the spaces it needs (`false`: every node reads every section) |
-| `PGMEM_CONSOLIDATION` | `true` | promotion to S4 (`false`: ablation) |
-| `PGMEM_PROMOTION_K` | `3` | independent results needed to promote a generalization |
-| `PGMEM_ANOMALY_Z`, `PGMEM_ANOMALY_WINDOW`, `PGMEM_ANOMALY_MIN` | `3.5`, `200`, `8` | the anomalous-value test |
-| `PGMEM_RETRIEVAL_LIMIT` | `5` | nodes per section of a prompt |
-| `PGMEM_CHANNELS` | `bm25,semantic,graph` | retrieval channels (ablations) |
+| `PGMEM_PROMOTION_K` | `3` | independent results needed to promote a generalization to S4 |
 | `PGMEM_EMBED_MODEL`, `OLLAMA_URL` | `nomic-embed-text`, `http://localhost:11434` | embedding model of the semantic channel |
-| `PGMEM_ON_DEMAND`, `PGMEM_MEMORY_QUERIES` | `true`, `2` | the `query_memory` tool and its rounds per decision |
-| `PGMEM_CLAIM_TTL_S` | `600` | expiry of a per-entity lock |
-| `PGMEM_ANALYZER_LLM` | `true` | `false`: the analysis agent runs its deterministic rules only |
-| `PGMEM_ANALYSIS_DEPTH` | `3` | how far the impact analysis follows what rests on a node |
-| `PGMEM_ANALYSIS_SOURCES` | `memory,provenance` | sources the analysis agent analyzes (assessments always run) |
-| `PGMEM_PROVENANCE`, `PGMEM_JSONL_GLOB` | `auto`, `output/flowcept_buffer_*.jsonl` | Flowcept source of the analysis agent |
+| `FLOWCEPT_SETTINGS_PATH` | | Flowcept settings; the analysis agent reads the provenance when they publish online |
 | `PGMEM_FAULTS`, `PGMEM_FAULTS_LOG` | unset | fault injection (`evaluation/faults.py`) and its ground-truth log |
 | `TOOL_CALL_RETRIES` | `3` | retries when the LLM gives no tool call |
 | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_RPM`, `LLM_RPD`, `LLM_SEED` | | the model (`docker/local_llm.py`); `LLM_PROVIDER=scripted` for tests |
@@ -326,12 +317,9 @@ docker compose up -d redis
 docker compose --profile analysis run -d --rm --no-deps --name pgmem-analyzer -e PGMEM_NAMESPACE=run1 analyzer
 # campaign
 docker compose run --rm --no-deps -e PGMEM_MODE=full -e PGMEM_NAMESPACE=run1 -e "SEEDS=CNC(N)=O,CNC(N)=O" -e MAX_ITERATIONS=3 gaied
-# memory, post-execution report, shareable zip
+# what the memory holds
 docker compose run --rm --no-deps -e PGMEM_NAMESPACE=run1 gaied python -m pgmem.show
-docker compose run --rm --no-deps -e PGMEM_NAMESPACE=run1 gaied python -m pgmem.goal   # or: set "..."
-docker compose run --rm --no-deps -e PGMEM_NAMESPACE=run1 analyzer python -m pgmem.analyzer --post
 docker stop pgmem-analyzer
-docker compose run --rm --no-deps gaied python -m pgmem.collect --namespace run1
 ```
 
 With a model served by Ollama on the host, add `-e OLLAMA_URL=http://host.docker.internal:11434
@@ -347,7 +335,7 @@ python tests/test_graph.py              # the graph: edges, traversal across spa
 python tests/test_pgmem.py              # spaces, routing, verdicts, consolidation, analysis agent (scripted LLM, no xTB)
 python tests/test_generic_domain.py     # the core with a non-chemical domain and with no domain at all
 python tests/test_pgmem_agent_loop.py   # GAIED's real agents and LangGraph loop with the analysis agent
-python tests/test_pgmem_flowcept.py     # Flowcept online channel and post-execution analysis
+python tests/test_pgmem_flowcept.py     # Flowcept's online channel, as the analysis agent receives it
 ```
 
 References: [3] Mnemo (Cuadros et al., 2026); [4] CASCADE; [5] Magnolia; [7] Liu et al., lifelong materials agents;

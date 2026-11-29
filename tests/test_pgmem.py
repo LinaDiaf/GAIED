@@ -22,7 +22,6 @@ from pgmem.agent_client import MemoryClient, split_knowledge  # noqa: E402
 from pgmem.analyzer import Analyzer  # noqa: E402
 from pgmem.config import Config  # noqa: E402
 from pgmem.llm import AnalysisLLM, parse_json  # noqa: E402
-from pgmem.provenance import JsonlProvenance, ProvenanceIndex, entity_of  # noqa: E402
 from pgmem.schema import ANALYST, claim, guidance, judgment, observation  # noqa: E402
 from pgmem.store import MemoryStore  # noqa: E402
 
@@ -34,8 +33,9 @@ CF3 = ["CC(F)(F)F", "OCC(F)(F)F", "NCC(F)(F)F", "CCC(F)(F)F"]
 
 
 class FakeSource:
+    """Flowcept's online channel, fed by the test."""
     def __init__(self) -> None:
-        self.index, self.pending = ProvenanceIndex(), []
+        self.pending = []
 
     def poll(self):
         out, self.pending = self.pending, []
@@ -49,6 +49,7 @@ class NoLLM:
 
 
 def setup(mode: str = "full", llm=None, source=None, **cfg_kw):
+    source = source if source is not None else FakeSource()
     cfg = Config(mode=mode, namespace=f"test-{time.time_ns()}", redis_host=HOST, redis_port=PORT,
                  campaign_id="c1", **cfg_kw)
     store = MemoryStore.connect(HOST, PORT, cfg.namespace)
@@ -65,6 +66,10 @@ def drain(an, rounds: int = 200):
             break
 
 
+def features_of(store, node_id):
+    return [e["target"][5:] for e in store.graph.outgoing(node_id, ["ABOUT"]) if e["target"].startswith("feat:")]
+
+
 def judgments(store, rule=None, kind=None):
     return [j for j in store.all("S3") if (rule is None or j.data["rule"] == rule) and (kind is None or j.kind == kind)]
 
@@ -77,11 +82,17 @@ def value(c, x, v, cond=OK):
     return c.record_result(x, v, cond, f"t-{x}-{time.time_ns()}", "w1", "c1")
 
 
-def conclude(c, items=None, proposals=None, plan="plan"):
+def conclude(c, items=None, proposals=None):
     if proposals is not None:
         c.record_proposals(proposals)
     text = "Conclusions." + (("\nKNOWLEDGE\n" + json.dumps(items)) if items else "")
-    return c.record_conclusion(text, plan, None)
+    return c.record_conclusion(text, None)
+
+
+def llm_call(agent: str, node: str, answer: str) -> dict:
+    """A Flowcept record of an agent's LLM call, as GAIED's interceptor writes it."""
+    return {"type": "task", "subtype": "llm_call", "task_id": f"llm-{time.time_ns()}", "ended_at": time.time(),
+            "custom_metadata": {"agent": agent, "node": node}, "generated": {"response": answer}}
 
 
 # ============================================================================== spaces: writers and invariants
@@ -164,7 +175,7 @@ def test_agent_writes_observations_attempts_and_claims_with_their_relations():
     assert retrieval.attempt_outcome(s, att) == {"computed": 2, "failed": 1, "values": [11.2]}
     c = s.by_key("S2", "CCO#a1|0")[0]
     assert [e["origin"] for e in s.graph.outgoing(c.id, ["SUPPORTED_BY"])] == ["llm"]
-    assert s.features_of(c.id) == ["nitrile"] and "feat:nitrile" in {
+    assert features_of(s, c.id) == ["nitrile"] and "feat:nitrile" in {
         e["target"] for e in s.graph.outgoing("ent:CC#N", ["HAS_FEATURE"])}
 
 
@@ -263,11 +274,6 @@ def test_routing_gives_each_node_the_spaces_it_needs():
     assert "Guidance from the analysis agent (S5)" in upd and "Procedures that apply now (S4)" in upd
     assert "Best results" in upd
     assert "Guidance" not in a2.context("update", "x")                   # delivered once (cursor)
-    cfg2 = Config(**{**cfg.__dict__, "routing": False})
-    a3 = client(s, cfg2, "CCC(F)(F)F#a3")
-    conclude(a3, proposals=["CCCCO"])
-    every = a3.context("plan", "x")
-    assert "Your recent attempts" in every and "Guidance" in every and "(S4)" in every
 
 
 def test_on_demand_answer_reads_every_space_and_is_logged():
@@ -294,15 +300,6 @@ def test_failures_of_a_feature_warn_at_two_and_consolidate_at_k():
     assert retrieval.applicable(procs[0], retrieval.build_query("", ["CCCC(F)(F)F"]), s)
     expl = judgments(s, "failure_explanation")
     assert expl and all(e["origin"] == "llm" for e in s.graph.outgoing(expl[0].id, ["EXPLAINS"]))
-
-
-def test_without_consolidation_nothing_reaches_s4():
-    cfg, s, an = setup(consolidation=False)
-    a1 = client(s, cfg, "a1")
-    for x in CF3:
-        fail(a1, x)
-    drain(an)
-    assert not s.all("S4") and judgments(s, "recurring_failure")
 
 
 def test_a_failure_boundary_is_withdrawn_when_its_feature_stops_failing():
@@ -369,15 +366,14 @@ def test_an_anomalous_value_is_flagged_against_the_recent_values():
     assert verification.StoreView(s).value("OCCCCO") is None
 
 
-def test_impact_follows_what_rests_on_a_result_and_the_ablation_stops_at_one_hop():
-    for depth, expected in ((3, {1, 2}), (1, {1})):
-        cfg, s, an = setup(analysis_depth=depth)
-        a1 = client(s, cfg, "a1")
-        o = value(a1, "CCCO", 9.0)
-        conclude(a1, [{"statement": "CCCO is promising", "epistemic_status": "hypothesis", "supporting": ["CCCO"]}])
-        c = s.by_key("S2", "a1|0")[0]
-        an._judge("diagnosis", "test", "k", "rests on the claim", "observation", based_on=[c.id])
-        assert {d["depth"] for d in an._impact(o)} == expected
+def test_impact_follows_what_rests_on_a_result_over_several_hops():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    o = value(a1, "CCCO", 9.0)
+    conclude(a1, [{"statement": "CCCO is promising", "epistemic_status": "hypothesis", "supporting": ["CCCO"]}])
+    c = s.by_key("S2", "a1|0")[0]
+    an._judge("diagnosis", "test", "k", "rests on the claim", "observation", based_on=[c.id])
+    assert {d["depth"] for d in an._impact(o)} == {1, 2}
 
 
 # ============================================================================== judge: verdicts
@@ -438,7 +434,7 @@ def test_a_supported_group_comparison_is_promoted():
     an._verdict(c, {"form": "comparison", "a": "feature:trifluoromethyl", "relation": "higher",
                     "b": "feature:nitrile"}, "test")
     f = [f for f in s.all("S4", ("fact",)) if f.kind == "group_statement"]
-    assert f and set(s.features_of(f[0].id)) == {"trifluoromethyl", "nitrile"}
+    assert f and set(features_of(s, f[0].id)) == {"trifluoromethyl", "nitrile"}
 
 
 def test_statements_that_fit_no_form_are_not_sent_to_the_llm():
@@ -483,7 +479,7 @@ def test_a_new_result_rechecks_only_the_statements_in_its_scope():
     value(a1, "CCO", 9.5)
     drain(an)
     v = verification.latest_verdict(s, c.id)
-    assert v.data["verdict"] == "supported" and s.graph.outgoing(v.id, ["SUPERSEDES"])
+    assert v.data["verdict"] == "supported" and v.data["previous"] == "inconclusive"
 
 
 def test_a_supported_feature_effect_is_promoted_with_k_results_and_withdrawn_later():
@@ -545,16 +541,6 @@ def test_a_procedure_that_stops_working_is_withdrawn():
     assert retrieval.retracted(s, p.id) is not None and judgments(s, "procedure_no_longer_effective")
 
 
-def test_repeated_proposals_are_judged_on_what_was_known_when_proposing():
-    cfg, s, an = setup()
-    a1 = client(s, cfg, "a1")
-    value(a1, "CCO", 9.0)
-    conclude(a1, proposals=["CCO", "CCCO"])
-    drain(an)
-    j = judgments(s, "repeated_proposals")
-    assert j and "1 already computed" in j[0].text and not [g for g in s.all("S5") if "proposed" in g.text]
-
-
 def test_analysis_work_is_not_lost_when_the_llm_is_unavailable():
     cfg, s, an = setup(llm=NoLLM())
     a1 = client(s, cfg, "a1")
@@ -567,20 +553,11 @@ def test_analysis_work_is_not_lost_when_the_llm_is_unavailable():
     assert judgments(s, "failure_explanation")
 
 
-def test_without_the_memory_source_only_the_assessments_run():
-    cfg, s, an = setup(analysis_sources=("provenance",))
-    a1 = client(s, cfg, "a1")
-    for x in CF3:
-        fail(a1, x)
-    drain(an)
-    assert not s.all("S3") and not s.all("S4")
-
-
 # ============================================================================== goal
 def test_goal_is_written_once_and_starts_the_analysis_prompts():
     cfg, store, an = setup()
-    store.update_goal("raise the ionization energy")
-    store.set_goal(cfg.goal)
+    store.set_goal("raise the ionization energy")
+    store.set_goal(cfg.goal)                                              # written once: the first one stays
     assert store.goal() == "raise the ionization energy"
 
     class Recording:
@@ -606,11 +583,18 @@ def test_quotes_are_matched_without_threshold():
     assert not quoted_in("lowest", text)
 
 
-def _iteration(c, results, plan):
+def _iteration(c, results, plan, an=None):
+    """One iteration of an agent; its plan and conclusions reach the analysis agent through Flowcept's records."""
+    if an is not None:
+        an.source.pending.append(llm_call(c.agent, "update", plan))
+    time.sleep(0.01)
     c.record_proposals([x for x, _ in results])
     for x, v in results:
         value(c, x, v)
-    c.record_conclusion("Conclusions.", plan, None)
+    if an is not None:
+        an.source.pending.append(llm_call(c.agent, "conclude", "Conclusions."))
+    time.sleep(0.01)
+    c.record_conclusion("Conclusions.", None)
 
 
 def test_results_moving_away_from_the_goal_are_observed():
@@ -625,14 +609,15 @@ def test_results_moving_away_from_the_goal_are_observed():
 def test_goal_drift_needs_a_quote_and_its_reminder_is_assessed_next_time():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
-    _iteration(a1, [("CCO", 12.0)], "Plan: find the molecule with the lowest ionization energy.")
+    _iteration(a1, [("CCO", 12.0)], "Plan: find the molecule with the lowest ionization energy.", an)
     drain(an)
     d = judgments(s, "goal_drift")
     assert d and d[0].data["epistemic_status"] == "hypothesis"
+    assert [r["subtype"] for r in d[0].prov] == ["llm_call", "llm_call"]   # read from Flowcept, not the memory
     g = [g for g in s.all("S5") if g.data["check"].get("goal_drift")]
     assert g and g[0].data["target"] == "a1"
     a1.context("update", "x")
-    _iteration(a1, [("CCCO", 13.0)], "Plan: higher values.")
+    _iteration(a1, [("CCCO", 13.0)], "Plan: higher values.", an)
     drain(an)
     a = [j for j in judgments(s, "assessment") if g[0].id in j.key]
     assert a and a[0].data["applied"] is True and a[0].data["effective"] is True
@@ -643,42 +628,32 @@ def test_a_drift_whose_quote_is_not_in_the_agent_text_is_not_kept():
         def ask_json(self, system, user):
             return {"aligned": False, "quote": "we now minimize the ionization energy", "reason": "-"}
     cfg, s, an = setup(llm=Inventing())
-    _iteration(client(s, cfg, "a1"), [("CCO", 12.0)], "Plan: propose molecules with a higher ionization energy.")
+    _iteration(client(s, cfg, "a1"), [("CCO", 12.0)], "Plan: propose molecules with a higher ionization energy.", an)
     drain(an)
     assert not judgments(s, "goal_drift") and float(s.r.hget(an.stats_key, "goal_drift_unquoted")) == 1
 
 
 # ============================================================================== provenance and evaluation support
-def test_provenance_stream_counts_redundancy_and_telemetry():
-    src = FakeSource()
-    cfg, s, an = setup(source=src)
+def test_an_agent_that_uses_an_unreliable_result_in_its_answer_is_asked_to_reassess():
+    cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
-    value(a1, "CCO", 9.0)
-    src.pending = [{"type": "task", "subtype": "parsl_task", "task_id": f"t{i}", "status": "FINISHED",
-                    "activity_id": "compute_ionization_energy", "used": {"smiles": "CCO"}} for i in range(2)] + [
-        {"type": "task", "subtype": "llm_call", "task_id": "l1", "used": {"has_tools": True}, "generated": {},
-         "custom_metadata": {"node": "tool_calling", "elapsed_ms": 1500}}]
+    value(a1, "CCCO", 3.0, {**COND, "converged": False, "opt_steps": 3})
     drain(an)
-    stats = s.r.hgetall(an.stats_key)
-    assert judgments(s, "redundant_computation") and float(stats["provenance_records"]) == 3
-    assert float(stats["llm_without_tool_calls"]) == 1 and float(stats["llm_ms_tool_calling"]) == 1500
+    an.source.pending.append(llm_call("a1", "conclude", "CCCO has the lowest value, 3.0 eV, so short alcohols win."))
+    an.source.pending.append(llm_call("a2", "update", "Next, try CCCCO and OCCO."))      # does not use it
+    drain(an)
+    used = judgments(s, "unreliable_result_used")
+    assert [j.key.split("|")[0] for j in used] == ["a1"] and used[0].prov[0]["subtype"] == "llm_call"
+    g = [g for g in s.all("S5") if g.data["target"] == "a1" and "Reassess" in g.text]
+    assert len(g) == 1 and float(s.r.hget(an.stats_key, "provenance_records")) == 2
 
 
-def test_jsonl_provenance_on_a_real_gaied_file():
-    p = JsonlProvenance(os.path.join(ROOT, "output", "flowcept_buffer_SC.jsonl"))
-    p.poll()
-    comps = p.index.computations()
-    assert len(comps) == 16 and entity_of(comps[0]) == "NC(N)=O"
-    assert p.poll() == []
-
-
-def test_warm_start_replays_observations_and_claims_for_consolidation():
-    cfg, s, an, _ = cf3_memory(3)
-    export = s.export()
-    cfg2, s2, an2 = setup()
-    assert s2.import_experience(export) >= 6
-    drain(an2)
-    assert [f.kind for f in s2.all("S4", ("fact",))] == ["failure_boundary"]
+def test_the_goal_check_waits_for_the_provenance_of_the_iteration():
+    cfg, s, an = setup()
+    a1 = client(s, cfg, "a1")
+    _iteration(a1, [("CCO", 12.0)], "", None)                           # no Flowcept record yet
+    drain(an)
+    assert not s.r.hget(an.stats_key, "goal_checks")                    # left pending, not judged blind
 
 
 def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message():
@@ -689,7 +664,7 @@ def test_faults_follow_the_file_rewritten_during_a_run_with_the_ordinary_message
     try:
         def run(smi):
             try:
-                faults.before(smi, 10)
+                faults.before(smi)
                 return "ok"
             except RuntimeError as exc:
                 return str(exc)

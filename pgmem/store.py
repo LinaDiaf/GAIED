@@ -67,13 +67,9 @@ class MemoryStore:
 
     # ------------------------------------------------------------------ goal
     def set_goal(self, goal: str) -> None:
-        """The campaign goal, written only if absent: the first process that starts, or a human before the
-        campaign (python -m pgmem.goal set), decides it."""
+        """The campaign goal, written only if absent: the first process that starts decides it."""
         if goal:
             self.r.setnx(self._k("goal"), goal)
-
-    def update_goal(self, goal: str) -> None:
-        self.r.set(self._k("goal"), goal)
 
     def goal(self) -> str:
         return self.r.get(self._k("goal")) or ""
@@ -164,12 +160,6 @@ class MemoryStore:
     def count(self, space: str) -> int:
         return int(self.r.zcard(self._k(space, "idx")))
 
-    def entities_of(self, node_id: str) -> list[str]:
-        return [e["target"][4:] for e in self.graph.outgoing(node_id, ["ABOUT"]) if e["target"].startswith("ent:")]
-
-    def features_of(self, node_id: str) -> list[str]:
-        return [e["target"][5:] for e in self.graph.outgoing(node_id, ["ABOUT"]) if e["target"].startswith("feat:")]
-
     # ------------------------------------------------------------------ relations
     def link(self, source: str, target: str, relation: str, by: str, origin: str = "deterministic",
              **props) -> tuple[str, bool]:
@@ -236,37 +226,13 @@ class MemoryStore:
                             "payload": json.loads(f.get("payload") or "{}")})
         return sorted(out, key=lambda e: e["t"])
 
-    # ------------------------------------------------------------------ export, import, maintenance
+    # ------------------------------------------------------------------ export and maintenance
     def export(self) -> dict:
         return {"namespace": self.ns, "design": "pgmem-v4", "goal": self.goal(),
                 "spaces": {s: [n.to_dict() for n in self.all(s)] for s in SPACES},
                 "edges": self.graph.all(),
                 "deliveries": {n.id: self.deliveries(n.id) for s in ("S4", "S5") for n in self.all(s)},
                 "analyzer_stats": self.r.hgetall(self._k("analyzer", "stats"))}
-
-    def import_experience(self, export: dict) -> int:
-        """Warm start: replay the observations (S1) and statements (S2) of an earlier campaign's export into this
-        memory, through their topics, so that the analysis agent judges and consolidates them as if they had just
-        happened. Judgments, facts and guidance are not copied: they are derived again."""
-        n = 0
-        for d in export.get("spaces", {}).get("S1", []):
-            o = Node.from_dict(d)
-            nid, merged = self.add_observation(o)
-            if not merged and DOMAIN.valid(o.key):
-                self.link(nid, self.entity(o.key), "ABOUT", CODE)
-            n += 1
-        for d in export.get("spaces", {}).get("S2", []):
-            c = Node.from_dict(d)
-            if c.type != "clm":
-                continue
-            self.add(c)
-            for x in DOMAIN.entities_in(c.text):
-                if DOMAIN.valid(x):
-                    self.link(c.id, self.entity(x), "ABOUT", c.author)
-            for f in DOMAIN.features_named_in(c.text):
-                self.link(c.id, self.feature(f), "ABOUT", c.author)
-            n += 1
-        return n
 
     def reset(self) -> int:
         keys = list(self.r.scan_iter(f"{self.ns}:*"))

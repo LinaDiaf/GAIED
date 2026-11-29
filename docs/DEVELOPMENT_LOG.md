@@ -100,3 +100,17 @@ What changed:
   kept), procedures pushed as guidance, the `task_error` and `repeated_failure` diagnoses;
 - evaluation: ablations `full-no-consolidation` and `full-no-routing`; warm start from an earlier run's memory;
   consolidation metrics. Results of earlier designs are not comparable.
+
+## Final cleanup of v4
+
+- The analysis agent reads its two sources for what each one holds: the memory for what was computed and stated, and
+  Flowcept's online stream for what the agents read and wrote in their LLM calls. From the provenance it takes the
+  agents' plans and conclusions (checked against the goal; no longer copied into the attempts) and finds the agents
+  whose answers use a result the memory holds as unreliable. GAIED's LLM call record gains its end time.
+- Removed because nothing read them: the relations `SUPERSEDES` (a verdict keeps the previous one in its data) and
+  `JUSTIFIED_BY` (proposed by the LLM, used by no rule); the agents' `contradicting` and `explains` citations; the
+  provenance telemetry and the redundancy and repeated-proposal judgments (measured from the provenance by the
+  evaluation); the `structured` mode; the ablation switches and conditions; the `invalid_artifacts` and
+  `redundant_computations` scenarios and truncation faults; the warm start; the post-execution report, the JSONL
+  provenance source and `pgmem.collect`; the goal command line; unused functions.
+- The evaluation answers one question with two scenarios and three conditions (30 runs in `main`).

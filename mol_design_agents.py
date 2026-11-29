@@ -175,10 +175,9 @@ def xtb_conditions(config: XTBConfig) -> dict:  # [pgmem] experimental condition
 
 def _compute_energy_info(config: XTBConfig, smiles: str) -> tuple[float, dict]:  # [pgmem]
     """The original computation, also returning its conditions and whether the optimization converged."""
-    steps = config.search_steps
     if os.environ.get('PGMEM_FAULTS'):  # [pgmem] controlled evaluation only
         from evaluation import faults
-        steps = faults.before(smiles, steps)
+        faults.before(smiles)
 
     # Make the initial geometry
     xyz = _generate_initial_xyz(smiles)
@@ -194,7 +193,7 @@ def _compute_energy_info(config: XTBConfig, smiles: str) -> tuple[float, dict]: 
     # to handle interfaces to XTB
     atoms.calc = calc
     dyn = LBFGSLineSearch(atoms, logfile=None)
-    converged = dyn.run(fmax=config.search_fmax, steps=steps)  # [pgmem] keep the convergence flag
+    converged = dyn.run(fmax=config.search_fmax, steps=config.search_steps)  # [pgmem] keep the convergence flag
 
     neutral_energy = atoms.get_potential_energy()
 
@@ -390,6 +389,7 @@ class XTBSimulationAgent(Agent):
                             'activity_id': f'SomeAPI_llm/{self_llm.model}',
                             'subtype': 'llm_call',
                             'status': 'FINISHED',
+                            'ended_at': _time.time(),  # [pgmem] when the answer was given (read by the analysis agent)
                             'used': {
                                 'model': self_llm.model,
                                 'temperature': self_llm.temperature,
@@ -682,7 +682,7 @@ class XTBSimulationAgent(Agent):
                 except Exception as exc:
                     logger.warning('Shared memory read failed: %s', exc)
             # [pgmem] on demand: the agent may also call the query_memory tool before deciding
-            _ask = memory is not None and memory.cfg.structured and memory.cfg.on_demand
+            _ask = memory is not None and memory.cfg.full
             _tools_llm = (self.generation_llm.bind_tools(list(self.tools_by_name.values()) + [memory.tool()])
                           if _ask else self.llm_with_tools)
             _msgs = [
@@ -859,7 +859,7 @@ class XTBSimulationAgent(Agent):
             if memory is not None:  # [pgmem] the agent's statements and this attempt -> S2
                 try:
                     response.content = memory.record_conclusion(
-                        response.content, state.plan, getattr(response, '_prov', None))
+                        response.content, getattr(response, '_prov', None))
                 except Exception as exc:
                     logger.warning('Shared memory write failed: %s', exc)
             new_state = SearchState(

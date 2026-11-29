@@ -16,27 +16,27 @@ Relations (source -> target), by family:
   association    ABOUT           obs, clm, jdg, fact, proc -> entity or feature it is about
                  HAS_FEATURE     entity -> feature (from the domain)
                  RAN             att -> obs computed in that iteration
-  evidence       SUPPORTED_BY    clm (cited, llm) | jdg verdict, fact (checked) -> obs
-                 CONTRADICTED_BY clm (cited, llm) | jdg verdict (checked) -> obs
-                 EXPLAINS        clm, jdg -> obs, clm it proposes to explain
+  evidence       SUPPORTED_BY    clm (cited by its author, llm) | jdg verdict, fact (checked) -> obs
+                 CONTRADICTED_BY jdg verdict (checked) -> obs
+                 EXPLAINS        jdg -> the failed observations it proposes to explain
   judgment       JUDGES          jdg -> the node it is about (claim, observation, attempt, fact, procedure, guidance)
                  BASED_ON        jdg -> what it rests on (observations, attempts, claims, other judgments)
-                 SUPERSEDES      jdg -> the earlier judgment it replaces (a new verdict on the same claim)
   consolidation  PROMOTED_FROM   fact -> the claim, verdict, diagnosis and observations it was promoted from
                  DERIVED_FROM    proc -> the failure boundary it was derived from
-                 JUSTIFIED_BY    proc -> a fact that justifies it
   prescription   APPLIES         gd -> the judgment, fact or procedure it applies
 
-What rests on a node is reached by following IMPACT edges backwards (dependents()): a verdict rests on the
-observations that support it, a fact on what it was promoted from, a procedure on its boundary, guidance on what it
-applies. Association edges give context and are never propagated.
+Each relation is read by at least one mechanism: retrieval and the feature groups of verdicts (ABOUT, HAS_FEATURE),
+the outcome of an iteration (RAN), the impact analysis and the traceability of facts (SUPPORTED_BY, BASED_ON,
+PROMOTED_FROM), what the agents are shown (EXPLAINS, JUDGES), withdrawals and assessments (JUDGES, DERIVED_FROM,
+APPLIES), the evaluation of corrupted results (CONTRADICTED_BY). What rests on a node is reached by following IMPACT
+edges backwards (dependents()); association edges give context and are never propagated.
 
 Redis keys (namespace pgmem:{ns}:graph):
   edge:{id}       the edge (JSON)        out:{node} / in:{node}   ids of the edges leaving / entering a node
   edgekey         hash "source|type|target|origin" -> edge id (one edge per relation and origin)
   edges           sorted set of all edge ids by creation time
   entities        set of the entity and feature nodes
-Creation and deletion run as Lua scripts: the edge, both indexes and the triple index change together or not at all.
+Creation runs as a Lua script: the edge, both indexes and the triple index are written together or not at all.
 """
 from __future__ import annotations
 
@@ -48,12 +48,7 @@ from typing import Callable, Iterable
 
 import redis
 
-ASSOCIATION = ("ABOUT", "HAS_FEATURE", "RAN")
-EVIDENCE = ("SUPPORTED_BY", "CONTRADICTED_BY", "EXPLAINS")
-JUDGMENT = ("JUDGES", "BASED_ON", "SUPERSEDES")
-CONSOLIDATION = ("PROMOTED_FROM", "DERIVED_FROM", "JUSTIFIED_BY")
-PRESCRIPTION = ("APPLIES",)
-IMPACT = ("SUPPORTED_BY", "BASED_ON", "PROMOTED_FROM", "DERIVED_FROM", "JUSTIFIED_BY", "APPLIES")
+IMPACT = ("SUPPORTED_BY", "BASED_ON", "PROMOTED_FROM", "DERIVED_FROM", "APPLIES")
 ORIGINS = ("deterministic", "llm")
 ENTITY_TYPES = ("ent", "feat")
 
@@ -63,14 +58,12 @@ RELATIONS: dict[str, tuple[tuple, tuple]] = {
     "HAS_FEATURE": (("ent",), ("feat",)),
     "RAN": (("att",), ("obs",)),
     "SUPPORTED_BY": (("clm", "jdg", "fact"), ("obs",)),
-    "CONTRADICTED_BY": (("clm", "jdg"), ("obs",)),
-    "EXPLAINS": (("clm", "jdg"), ("obs", "clm")),
+    "CONTRADICTED_BY": (("jdg",), ("obs",)),
+    "EXPLAINS": (("jdg",), ("obs",)),
     "JUDGES": (("jdg",), ("obs", "att", "clm", "fact", "proc", "gd")),
     "BASED_ON": (("jdg",), ("obs", "att", "clm", "jdg")),
-    "SUPERSEDES": (("jdg",), ("jdg",)),
     "PROMOTED_FROM": (("fact",), ("clm", "jdg", "obs")),
     "DERIVED_FROM": (("proc",), ("fact",)),
-    "JUSTIFIED_BY": (("proc",), ("fact",)),
     "APPLIES": (("gd",), ("jdg", "fact", "proc")),
 }
 
@@ -83,14 +76,6 @@ redis.call('sadd', KEYS[3], ARGV[2])
 redis.call('hset', KEYS[4], ARGV[1], ARGV[2])
 redis.call('zadd', KEYS[5], ARGV[4], ARGV[2])
 return ARGV[2]
-"""
-_REMOVE = """
-if redis.call('del', KEYS[1]) == 0 then return 0 end
-redis.call('srem', KEYS[2], ARGV[2])
-redis.call('srem', KEYS[3], ARGV[2])
-redis.call('hdel', KEYS[4], ARGV[1])
-redis.call('zrem', KEYS[5], ARGV[2])
-return 1
 """
 
 
@@ -109,7 +94,7 @@ class Reach:
 class GraphStore:
     def __init__(self, client: redis.Redis, prefix: str, node_exists: Callable[[str], bool]) -> None:
         self.r, self.prefix, self.exists = client, prefix, node_exists
-        self._add, self._remove = client.register_script(_ADD), client.register_script(_REMOVE)
+        self._add = client.register_script(_ADD)
 
     def _k(self, *parts: str) -> str:
         return ":".join([self.prefix, *parts])
@@ -145,14 +130,6 @@ class GraphStore:
                               self._k("edgekey"), self._k("edges")],
                         args=[f"{source}|{relation}|{target}|{origin}", eid, json.dumps(edge, default=str), t])
         return got, got == eid
-
-    def remove(self, edge_id: str) -> bool:
-        e = self.get(edge_id)
-        if e is None:
-            return False
-        return bool(self._remove(keys=[self._k("edge", edge_id), self._k("out", e["source"]),
-                                       self._k("in", e["target"]), self._k("edgekey"), self._k("edges")],
-                                 args=[f"{e['source']}|{e['type']}|{e['target']}|{e['origin']}", edge_id]))
 
     # ------------------------------------------------------------------ read
     def get(self, edge_id: str) -> dict | None:

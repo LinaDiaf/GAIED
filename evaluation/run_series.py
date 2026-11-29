@@ -9,10 +9,9 @@ each, one after the other, each in its own memory namespace. Meant to run inside
     python -m evaluation.run_series main --only full           # a subset of conditions
 
 For each run, results/eval/<series>/<run id>/ receives: meta.json, campaign.log, analyzer.log, flowcept_settings.yaml,
-faults.json and faults.jsonl (every computation and injected fault: the ground truth), provenance.jsonl (every Flowcept record published
-during the run), memory.json and events.json (the memory at the end), and the post-execution report when the
-analysis agent ran. With --warm-start, the experience of an earlier run is replayed into each memory first. A run
-whose meta.json says "ok" is skipped, so an interrupted series can be resumed; a run made
+faults.json and faults.jsonl (every computation and injected fault: the ground truth), provenance.jsonl (every
+Flowcept record published during the run) and memory.json and events.json (the memory at the end). A run whose
+meta.json says "ok" is skipped, so an interrupted series can be resumed; a run made
 with another evaluation design (DESIGN in config.py) stops the series instead of being mixed with this one.
 
 Flowcept runs in online mode for every condition (the same settings, so the same overhead), and a recorder keeps
@@ -137,8 +136,7 @@ def watch_switch(recorder: ProvenanceRecorder, faults_path: str, faults_log: str
             return
 
 
-def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out_root: str,
-            warm_start: str | None = None) -> dict:
+def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out_root: str) -> dict:
     run_id = f"{scenario}__{condition}__r{rep}"
     run_dir = os.path.join(out_root, run_id)
     meta_path = os.path.join(run_dir, "meta.json")
@@ -182,8 +180,7 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
             "model": env.get("LLM_MODEL") or env.get("OLLAMA_MODEL"), "max_iterations": max_iterations,
             "llm_seed": env["LLM_SEED"], "motifs": sc.get("motifs"),
             "embed_model": env.get("PGMEM_EMBED_MODEL", "nomic-embed-text"),
-            "git_commit": git_commit(), "design": DESIGN, "warm_start": warm_start, "started_at": time.time(),
-            "status": "running"}
+            "git_commit": git_commit(), "design": DESIGN, "started_at": time.time(), "status": "running"}
     json.dump(meta, open(meta_path, "w"), indent=1)
     print(f"run {run_id} (namespace {namespace})", flush=True)
 
@@ -196,12 +193,6 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     if cond["analyzer"]:
         analyzer = subprocess.Popen([sys.executable, "-m", "pgmem.analyzer"], cwd=ROOT, env=env,
                                     stdout=open(os.path.join(run_dir, "analyzer.log"), "w"), stderr=subprocess.STDOUT)
-    if warm_start and cond["env"].get("PGMEM_MODE", "off") != "off":
-        # the experience of an earlier campaign, replayed into this memory before the agents start; the analysis
-        # agent judges and consolidates it first (conditions without a memory start empty, as in every run)
-        meta["warm_start_nodes"] = store.import_experience(json.load(open(warm_start)))
-        if analyzer is not None:
-            meta["warm_start_drained"] = drain(store, float(os.environ.get("EVAL_ANALYZER_DRAIN_S", "600")))
     timeout = float(os.environ.get("EVAL_CAMPAIGN_TIMEOUT_S", "5400"))
     try:
         with open(os.path.join(run_dir, "campaign.log"), "w") as log:
@@ -223,14 +214,6 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
             analyzer.kill()
     recorder.close()
     meta["provenance_records"] = recorder.n
-    if analyzer is not None and meta["status"] == "ok":
-        post_env = {**env, "PGMEM_PROVENANCE": "jsonl"}
-        post = subprocess.run([sys.executable, "-m", "pgmem.analyzer", "--post", "--jsonl",
-                               os.path.join(run_dir, "provenance.jsonl"), "--out", run_dir], cwd=ROOT, env=post_env,
-                              capture_output=True, text=True)
-        meta["post_analysis_exit_code"] = post.returncode
-        with open(os.path.join(run_dir, "analyzer.log"), "a") as fh:
-            fh.write(post.stdout + post.stderr)
     with open(os.path.join(run_dir, "memory.json"), "w") as fh:
         json.dump(store.export(), fh, indent=1, default=str)
     with open(os.path.join(run_dir, "events.json"), "w") as fh:
@@ -247,12 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", nargs="*", default=None, help="restrict to these conditions")
     ap.add_argument("--scenarios", nargs="*", default=None, help="restrict to these scenarios")
     ap.add_argument("--out", default=os.path.join(ROOT, "results", "eval"))
-    ap.add_argument("--warm-start", default=None,
-                    help="memory.json of an earlier run: its observations and statements are replayed into every "
-                         "memory condition before the agents start (the experience is reused across campaigns)")
     a = ap.parse_args(argv)
-    if a.warm_start and not os.path.exists(a.warm_start):
-        sys.exit(f"{a.warm_start} not found")
     cfg = SERIES[a.series]
     out_root = os.path.join(a.out, a.series)
     os.makedirs(out_root, exist_ok=True)
@@ -263,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     failed = 0
     for i, (s, c, r) in enumerate(runs, 1):
         print(f"[{i}/{len(runs)}]", end=" ")
-        failed += run_one(a.series, cfg, s, c, r, out_root, a.warm_start)["status"] != "ok"
+        failed += run_one(a.series, cfg, s, c, r, out_root)["status"] != "ok"
     print(f"done: {len(runs) - failed} ok, {failed} not ok. Metrics: python -m evaluation.metrics {out_root}")
     return 1 if failed else 0
 

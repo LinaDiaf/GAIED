@@ -171,9 +171,6 @@ class StoreView:
         self._count(entity, got[0], -1)
         return True
 
-    def mark_unreliable(self, entity: str) -> None:
-        self.s.r.sadd(self.k_bad, entity)
-
     def _count(self, entity: str, v: float, sign: int) -> None:
         pipe = self.s.r.pipeline()
         for f in list(DOMAIN.features(entity)) + [ALL]:
@@ -337,8 +334,8 @@ def latest_verdict(store, claim_id: str) -> Node | None:
 def record(store, c: Node, form: dict, result: dict, trigger: str, campaign_id: str | None = None) \
         -> tuple[Node | None, str | None]:
     """Write a verdict on a claim as a judgment (S3) when it differs from the latest one: JUDGES the claim,
-    SUPERSEDES the previous verdict, SUPPORTED_BY / CONTRADICTED_BY the observations it used. Returns (the new
-    verdict or None if unchanged, the previous verdict)."""
+    SUPPORTED_BY / CONTRADICTED_BY the observations it used; the previous verdict is kept in its data (the history
+    of a claim is its verdicts in time order). Returns (the new verdict or None if unchanged, the previous one)."""
     prev = latest_verdict(store, c.id)
     prev_v = prev.data["verdict"] if prev is not None else None
     if prev is not None and prev_v == result["verdict"] and prev.data.get("form") == form:
@@ -346,12 +343,11 @@ def record(store, c: Node, form: dict, result: dict, trigger: str, campaign_id: 
     j = judgment("verdict", "claim_check", c.id, f"Verdict on \"{c.text[:160]}\": {result['verdict']} "
                  f"({result['reason']})", "observation", None,
                  {"form": form, "verdict": result["verdict"], "reason": result["reason"],
-                  "checkable": result["checkable"], "n": result.get("n", 0), "trigger": trigger},
+                  "checkable": result["checkable"], "n": result.get("n", 0), "trigger": trigger,
+                  "previous": prev_v},
                  campaign_id=campaign_id)
     store.add(j, {"claim": c.id, "verdict": result["verdict"], "previous": prev_v})
     store.link(j.id, c.id, "JUDGES", ANALYST)
-    if prev is not None:
-        store.link(j.id, prev.id, "SUPERSEDES", ANALYST)
     rel = {"supported": "SUPPORTED_BY", "contradicted": "CONTRADICTED_BY"}.get(result["verdict"])
     for oid in result["evidence"] if rel else []:
         if store.exists(oid):

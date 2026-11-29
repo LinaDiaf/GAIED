@@ -30,7 +30,7 @@ COND = {"model": "toy"}
 
 def setup():
     cfg = Config(mode="full", namespace=f"test-generic-{time.time_ns()}", redis_host=HOST, redis_port=PORT,
-                 campaign_id="c1", channels=("bm25", "graph"))
+                 campaign_id="c1")
     store = MemoryStore.connect(HOST, PORT, cfg.namespace)
     return cfg, store, Analyzer(store, cfg, llm=AnalysisLLM("scripted"))
 
@@ -69,7 +69,7 @@ def test_entities_get_the_domain_identity_and_features():
 def test_recurring_failures_of_a_feature_are_consolidated_with_a_procedure_and_guidance():
     cfg, s, _, _ = alloy_memory()
     facts = s.all("S4", ("fact",))
-    assert [f.key for f in facts] == ["diverged|cr"] and s.features_of(facts[0].id) == ["cr"]
+    assert [f.key for f in facts] == ["diverged|cr"] and [e["target"] for e in s.graph.outgoing(facts[0].id, ["ABOUT"])] == ["feat:cr"]
     assert [p.key for p in s.all("S4", ("proc",))] == ["proc|diverged|cr"]
     msgs = [g.text for g in s.all("S5")]
     assert any("alloys with the element cr" in m for m in msgs), msgs
@@ -87,7 +87,7 @@ def test_retrieval_and_applicability_work_through_the_graph():
 def test_statements_are_checked_in_the_domain_unit():
     cfg, s, an, a1 = alloy_memory()
     a1.record_conclusion("Results.\nKNOWLEDGE\n" + '[{"statement": "The yield strength of Fe70Ni30 is above 300", '
-                         '"epistemic_status": "observation", "supporting": ["Fe70Ni30"]}]', "plan", None)
+                         '"epistemic_status": "observation", "supporting": ["Fe70Ni30"]}]', None)
     drain(an)
     ver = [j.data for j in s.all("S3") if j.kind == "verdict"]
     assert ver and ver[0]["verdict"] == "supported" and "MPa" in ver[0]["reason"], ver
@@ -102,15 +102,14 @@ from pgmem.config import Config
 from pgmem.domain import DOMAIN
 from pgmem import retrieval
 from pgmem.store import MemoryStore
-cfg = Config(mode="structured", namespace=f"test-base-{time.time_ns()}", redis_host=%r, redis_port=%d,
-             channels=("bm25", "graph"))
+cfg = Config(mode="full", namespace=f"test-base-{time.time_ns()}", redis_host=%r, redis_port=%d)
 s = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace)
 c = MemoryClient(s, cfg, "a1")
 c.record_result("sample-17", 4.2, {}, "t1", "w1", "c1")
 c.record_failure("sample-18", "crashed", "t2", "w1", "c1")
 assert DOMAIN.name == "generic" and cfg.goal == ""
-assert s.entities_of(s.all("S1")[0].id) == ["sample-17"] and not s.graph.outgoing("ent:sample-17", ["HAS_FEATURE"])
-hits = retrieval.retrieve(s, "S1", retrieval.build_query("", ["sample-17"]), 5, cfg.channels,
+assert s.exists("ent:sample-17") and not s.graph.outgoing("ent:sample-17", ["HAS_FEATURE"])
+hits = retrieval.retrieve(s, "S1", retrieval.build_query("", ["sample-17"]), 5, ("bm25", "graph"),
                           keep=lambda n: n.kind == "value")
 assert [e.key for e, _, _ in hits] == ["sample-17"]
 assert "rdkit" not in sys.modules and "domains.chemistry" not in sys.modules

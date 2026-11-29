@@ -91,7 +91,7 @@ Useful settings (add `-e NAME=value` before `gaied`):
 | `PGMEM_MODE=full`, `PGMEM_NAMESPACE=<name>` | shared memory and analysis agent (see `docs/PGMEM.md`) |
 
 With a local model on CPU a campaign can take an hour or more; a progress report is printed every 30 seconds.
-`docs/PGMEM.md` gives the full sequence with the analysis agent, the memory report and the post-execution analysis.
+`docs/PGMEM.md` gives the full sequence with the analysis agent and the memory report.
 
 ## Troubleshooting
 

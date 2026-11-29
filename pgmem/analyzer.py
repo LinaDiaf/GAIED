@@ -1,52 +1,48 @@
 """
-Independent analysis agent: an online consumer of the observations (S1), the agents' experiences (S2) and Flowcept's
-provenance stream. It writes the three spaces it owns and only those: judgments (S3), consolidated knowledge (S4) and
-guidance (S5). It subscribes to the topics of S1 and S2 only, so it never reacts to what it writes itself.
+Independent analysis agent: an online consumer of two sources, the memory (the topics of S1 observations and S2
+experiences) and Flowcept's provenance stream (the records of the agents' LLM calls). It writes the three spaces it
+owns and only those: judgments (S3), consolidated knowledge (S4) and guidance (S5); it never reads what it writes.
 
-    python -m pgmem.analyzer                      online, until stopped
-    python -m pgmem.analyzer --post [--out DIR]   post-execution report of the campaign and of the memory
+    python -m pgmem.analyzer        online, until stopped
+
+Memory and provenance answer different questions: the memory says what was computed and what the agents stated;
+the provenance says what the agents read and wrote in each LLM call, which the memory does not copy. The agent uses
+the provenance for two things the memory cannot see:
+  intent        the plan (plan, update nodes) and conclusions (conclude node) of each agent, read from its LLM calls,
+                are checked against the campaign goal (goal drift)
+  consumption   an agent whose LLM answer uses a result the memory holds as unreliable (often its own result, shown
+                in its prompt by GAIED without any warning) is asked to reassess what it concluded from it
 
 Four functions, in this order of priority:
-
-  monitor       deterministic rules on each event, with O(1) state per event (indexes and counters in Redis, a
-                bounded window of recent values, a bounded window of provenance records):
-                  S1 value     data quality (the domain's conditions); anomalous value (modified z-score against the
-                               recent reliable values); redundant computation (S1 merges and Flowcept tasks)
-                  S1 failure   confirmed cause (the domain's deterministic check); recurring failures of one class on
-                               entities that share a feature (failure and success counts per feature)
-                  S2 attempt   proposals of what was already known (inefficient exploration); results moving away
-                               from the goal over three iterations
-                  S2 claim     a statement citing an unreliable observation
-                  provenance   redundant computations, LLM calls and task errors (telemetry)
+  monitor       deterministic rules with O(1) state per event (indexes and counters in Redis, a bounded window of
+                recent values): data quality and anomalous values (S1); confirmed causes and recurring failures of a
+                class on entities that share a feature (S1); results moving away from the goal (S2); a statement
+                citing an unreliable result (S2); an unreliable result used in an agent's LLM answer (provenance)
   judge         verdicts on statements (the LLM gives the form, code decides: pgmem/verification.py), re-checked
                 only for the statements a new result can change; assessments of the guidance and procedures an agent
-                received, on its next attempt; goal drift (the LLM reads the plan against the goal, kept only with a
-                verbatim quote)
-  consolidate   promotion to S4 of the generalizations that passed a code-verified rule, with k = PGMEM_PROMOTION_K
+                received, on its next attempt; goal drift (the LLM reads the agent's plan and conclusions from the
+                provenance against the goal; kept only with a verbatim quote)
+  consolidate   promotion to S4 of the generalizations that passed a code-verified rule with k = PGMEM_PROMOTION_K
                 independent results: a failure boundary (k entities with the feature failed with the class, more
-                failures than successes) and a feature effect (a supported statement with k results per group);
-                retraction when later results stop supporting them; a procedure drafted (LLM) for each boundary
-  prescribe     guidance (S5) only where an agent can act on it, each with a machine-checkable expectation:
-                avoid a feature that fails, reassess a statement resting on an unreliable result or contradicted by
-                the results, return to the campaign goal; and every agent is told when consolidated knowledge is
-                withdrawn or a procedure stopped working
+                failures than successes) and a statement about a group of entities supported with k results per
+                group; retraction when later results stop supporting them; a procedure drafted (LLM) per boundary
+  prescribe     guidance (S5) only where an agent can act on it, each with a machine-checkable expectation
 
-The LLM is used only to interpret (claim forms, candidate explanations, procedure drafts, the goal check). Its work
-goes to a queue of its own, deduplicated by key and served only when no event is waiting, so that the deterministic
-findings are never delayed: its cost grows with the number of distinct patterns, statements and attempts, not with
-the number of events. Events are acknowledged once processed (Redis consumer groups, idempotent handlers); a failed
-one stays pending and is retried.
+The LLM is used only to interpret (claim forms, explanations of failures, procedure drafts, the goal check). Its
+work goes to a queue of its own, deduplicated by key and served only when no event waits, so that the deterministic
+findings are never delayed and its cost grows with the number of distinct patterns, statements and attempts, not
+with the number of events. Events are acknowledged once processed (Redis consumer groups, idempotent handlers); a
+failed one stays pending and is retried.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import os
 import socket
+import re
 import statistics
 import time
-from collections import Counter
 
 import redis
 
@@ -55,7 +51,7 @@ from .config import Config
 from .domain import DOMAIN
 from .goal import quoted_in, score
 from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, AnalysisLLM
-from .provenance import ProvenanceIndex, as_dict, entity_of, is_computation, make_source
+from .provenance import as_dict, as_float, make_source
 from .retrieval import active, attempt_outcome, flag_of, record as track_record, retracted
 from .schema import ANALYST, Node, entity_node, fact, guidance, judgment, procedure
 from .store import MemoryStore, normalize
@@ -64,12 +60,15 @@ log = logging.getLogger("pgmem.analyzer")
 ME = ANALYST
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
 EARLY_WARNING = 2         # distinct failures of a class on a feature before the agents are warned (S3, S5)
+ANALYSIS_DEPTH = 3        # how far the impact analysis follows what rests on a node
 MAD_SCALE = 0.6745        # modified z-score: 0.6745 (x - median) / MAD (Iglewicz and Hoaglin, 1993)
-
-
-def _intent(a: Node) -> str:
-    """What an agent wrote of its aims in an iteration: its plan and conclusions."""
-    return f"{a.data.get('plan_excerpt', '')}\n{a.data.get('conclusion_excerpt', '')}"
+ANOMALY_Z = 3.5           # the usual threshold of the modified z-score
+ANOMALY_WINDOW = 200      # recent reliable values an anomaly is judged against
+ANOMALY_MIN = 8           # values needed before any value is called anomalous
+EXCERPT = 1500            # characters of a plan or of conclusions read against the goal
+INTENT_WAIT_S = 120       # how long a goal check waits for the provenance of the agent's LLM calls
+PLAN_NODES = ("plan", "update")           # GAIED's nodes whose answer is the agent's plan
+_SMILES_CHAR = r"A-Za-z0-9@+\-\[\]()=#$/\\%."
 
 
 def _as_text(v) -> str:
@@ -85,16 +84,14 @@ class Analyzer:
     def __init__(self, store: MemoryStore, cfg: Config, llm: AnalysisLLM | None = None, source=None,
                  consumer: str | None = None) -> None:
         self.s, self.g, self.cfg = store, store.graph, cfg
-        self.llm = llm if (llm is not None or not cfg.analyzer_llm) else AnalysisLLM()
+        self.llm = llm if llm is not None else AnalysisLLM()
         self.source = source
-        self.index: ProvenanceIndex = source.index if source is not None else ProvenanceIndex()
         self.view = verification.StoreView(store)
         self.inputs = {store.topic("S1"): self._on_s1, store.topic("S2"): self._on_s2}
         self.tasks = store._k("analyzer", "tasks")
         self.group = cfg.analyzer_group
         self.consumer = consumer or f"{socket.gethostname()}-{os.getpid()}"
         self.stats_key = store._k("analyzer", "stats")
-        self.count_provenance = True
         if source is not None:
             store.r.hsetnx(self.stats_key, "provenance_records", 0)
         for stream in list(self.inputs) + [self.tasks]:
@@ -129,8 +126,7 @@ class Analyzer:
         if self.source is not None:
             for rec in self.source.poll():
                 self._on_provenance(rec)
-                if self.count_provenance:
-                    self._stat("provenance_records")
+                self._stat("provenance_records")
                 n += 1
         if n == 0:
             n += sum(self._handle(self.tasks, i, f, self._on_task)
@@ -147,6 +143,9 @@ class Analyzer:
         t0 = time.time()
         try:
             handler(fields.get("event", ""), json.loads(fields.get("payload") or "{}"))
+        except LookupError as exc:                # waiting for a provenance record: retried later
+            log.debug("%s %s waits (%s)", stream.rsplit(":", 2)[-2], msg_id, exc)
+            return False
         except Exception as exc:  # noqa: BLE001 - kept pending, retried later: no analysis work is lost
             log.warning("%s %s left pending (%s: %s)", stream.rsplit(":", 2)[-2], msg_id, type(exc).__name__, exc)
             return False
@@ -163,11 +162,9 @@ class Analyzer:
 
     def _on_s1(self, event: str, p: dict) -> None:
         o = self.s.get(p.get("node", ""))
-        if o is None or "memory" not in self.cfg.analysis_sources:
+        if o is None or event == "obs:merged":
             return
-        if event == "obs:merged":
-            self._redundancy(o)
-        elif o.kind == "value":
+        if o.kind == "value":
             self._on_value(o)
         else:
             self._on_failure(o)
@@ -177,10 +174,9 @@ class Analyzer:
         if n is None:
             return
         if n.type == "att":
-            self._assess(n)                      # kept in every configuration: it is how guidance is measured
-            if "memory" in self.cfg.analysis_sources:
-                self._on_attempt(n)
-        elif n.type == "clm" and "memory" in self.cfg.analysis_sources:
+            self._assess(n)
+            self._on_attempt(n)
+        elif n.type == "clm":
             self._on_claim(n)
 
     # ================================================================== writing S3, S4, S5
@@ -211,8 +207,6 @@ class Analyzer:
     def _guide(self, message: str, problem_type: str, status: str, applies: list[str], target: str = "*",
                check: dict | None = None) -> str | None:
         """Guidance (S5) to an agent (or "*"), linked to what it applies."""
-        if not self.cfg.guidance:
-            return None
         g = guidance(message, problem_type, status, target, check or {}, self.cfg.campaign_id)
         gid = self.s.add_guidance(g)
         for t in dict.fromkeys(applies):
@@ -234,7 +228,7 @@ class Analyzer:
 
     def _defer(self, task: str, key: str, **payload) -> None:
         """Interpretation by the LLM, done when no event is waiting; one task per key."""
-        if self.llm is None or not self.s.r.sadd(self._k("queued"), f"{task}|{key}"):
+        if not self.s.r.sadd(self._k("queued"), f"{task}|{key}"):
             return
         self.s.r.xadd(self.tasks, {"event": task, "payload": json.dumps({**payload, "key": key,
                                                                           "queued_at": time.time()})})
@@ -246,16 +240,14 @@ class Analyzer:
         self._stat("tasks")
 
     def _llm_json(self, system: str, user: str, with_goal: bool = True) -> dict:
-        if self.llm is None:
-            return {}
         self._stat("llm_calls")
         goal = self.s.goal_text() if with_goal else ""
         return self.llm.ask_json(system, f"{goal}\n\n{user}" if goal else user)
 
     def _impact(self, node: str) -> list[dict]:
-        """What rests on a node (impact analysis), through IMPACT edges, up to PGMEM_ANALYSIS_DEPTH."""
+        """What rests on a node (impact analysis), through IMPACT edges, up to ANALYSIS_DEPTH."""
         return [{"node": r.node, "depth": r.depth, "via": [e["type"] for e in r.path]}
-                for r in self.g.dependents(node, self.cfg.analysis_depth)]
+                for r in self.g.dependents(node, ANALYSIS_DEPTH)]
 
     # ================================================================== monitor: S1 values
     def _window(self) -> list[float]:
@@ -264,20 +256,19 @@ class Analyzer:
     def _anomaly(self, v: float) -> str | None:
         """A value far from the recent reliable values (modified z-score on the median and the MAD)."""
         w = self._window()
-        if len(w) < self.cfg.anomaly_min:
+        if len(w) < ANOMALY_MIN:
             return None
         med = statistics.median(w)
         mad = statistics.median(abs(x - med) for x in w)
         if mad == 0:
             return None
         z = MAD_SCALE * (v - med) / mad
-        if abs(z) < self.cfg.anomaly_z:
+        if abs(z) < ANOMALY_Z:
             return None
         return (f"value {v:.4g} {DOMAIN.unit} is far from the {len(w)} recent reliable values (median {med:.4g}, "
                 f"modified z-score {z:.1f}); it needs confirmation").replace("  ", " ")
 
     def _on_value(self, o: Node) -> None:
-        self._redundancy(o)
         issues = DOMAIN.data_quality_issues(o.data.get("value"), o.data.get("conditions", {}))
         if issues:
             self._flag(o, "; ".join(issues), "unreliable_result", "observation")
@@ -289,7 +280,7 @@ class Analyzer:
         if not self.view.admit(o.key, float(o.data["value"]), o.id):
             return                                # not the first reliable value of this entity
         self.s.r.lpush(self._k("window"), o.data["value"])
-        self.s.r.ltrim(self._k("window"), 0, self.cfg.anomaly_window - 1)
+        self.s.r.ltrim(self._k("window"), 0, ANOMALY_WINDOW - 1)
         for f in DOMAIN.features(o.key):
             self.s.r.sadd(self._k("ok", f), o.key)
         self._recheck(o.key, o.id)
@@ -297,17 +288,17 @@ class Analyzer:
 
     def _flag(self, o: Node, reason: str, rule: str, status: str) -> None:
         """An observation that should not be built on: judged (S3) and left out of verdicts and consolidation; the
-        authors of what rests on it are asked to reassess it."""
-        downstream = [{"task_id": d["task_id"], "activity_id": d.get("activity_id")}
-                      for r in o.prov if r.get("task_id") for d in self.index.downstream(r["task_id"])]
+        authors of what rests on it in the memory are asked to reassess it, and so is any agent whose LLM answers
+        use it later (provenance, _consumed)."""
         impact = self._impact(o.id)
         jid, new = self._judge("diagnosis", rule, o.id, f"Result {o.text} is not reliable: {reason}", status,
                                "data_quality", judges=[o.id], based_on=[o.id], about=entity_node(o.key),
-                               data={"reason": reason, "affected": impact, "downstream_tasks": downstream},
-                               prov=o.prov)
+                               data={"reason": reason, "affected": impact}, prov=o.prov)
         if not new:
             return
         self.s.r.hset(self._k("flagged"), o.id, jid)
+        for spelling in {o.key, o.data.get("spelling") or o.key}:
+            self.s.r.hset(self._k("flagged_spelling"), spelling, o.id)
         if self.view.withdraw(o.key, o.id):      # it had been counted: verdicts that used it may change
             for f in DOMAIN.features(o.key):
                 self.s.r.srem(self._k("ok", f), o.key)
@@ -321,18 +312,8 @@ class Analyzer:
                         + "; ".join(f"\"{c.text[:120]}\"" for c in mine[:3]) + ".", "data_quality", status, [jid],
                         author, {"reassess_obs": [o.id]})
 
-    def _redundancy(self, o: Node) -> None:
-        """The same entity computed more than once (memory merges and Flowcept tasks of the campaign)."""
-        tasks = {r["task_id"] for x in self.s.by_key("S1", o.key) for r in x.prov if r.get("task_id")}
-        tasks |= set(self.s.r.smembers(self._k("prov_tasks", o.key)))
-        if len(tasks) > 1:
-            self._judge("diagnosis", "redundant_computation", o.key, f"{o.key} was computed {len(tasks)} times",
-                        "observation", "workflow", judges=[o.id], about=entity_node(o.key),
-                        prov=[{"task_id": t} for t in sorted(tasks)])
-
     # ================================================================== monitor: S1 failures
     def _on_failure(self, o: Node) -> None:
-        self._redundancy(o)
         fclass, key = o.data["failure_class"], o.key
         cause = DOMAIN.confirm_cause(fclass, o.data.get("spelling") or key)
         if cause:                                 # a deterministic check confirms the cause
@@ -381,7 +362,7 @@ class Analyzer:
                 check = {"failure_class": fclass, "feature": feat, "avoid_keys": keys}
             self._guide(msg, "technical_failure", "observation", [did], check=check)
             self._defer("explain", key, diagnosis=did, failure_class=fclass, feature=feat)
-        if self.cfg.consolidation and len(keys) >= self.cfg.promotion_k:
+        if len(keys) >= self.cfg.promotion_k:
             self._promote_boundary(key, fclass, feat, fails, did)
 
     # ================================================================== consolidate: failure boundaries
@@ -433,8 +414,6 @@ class Analyzer:
                     self._guide(f"Your statement \"{c.text[:160]}\" rests on an unreliable result ({o.text}: {why}); "
                                 "reassess it.", "data_quality", "observation", [jid], c.author,
                                 {"reassess_obs": [o.id]})
-        if not self.cfg.structured:
-            return
         if verification.could_be_checked(c.text):
             self._defer("extract", c.id, claim=c.id)    # the LLM puts it in a checkable form, later
         else:                                           # names no entity, number or feature: fits no form
@@ -477,8 +456,7 @@ class Analyzer:
                                                f"({res['reason']})", [j.id]):
                 self._guide(f"Established knowledge withdrawn: \"{f.text}\" is no longer supported by the results "
                             f"({res['reason']}).", "scientific_contradiction", "observation", [fid])
-        elif (res["verdict"] == "supported" and verification.involves_group(form) and self.cfg.consolidation
-              and res["n"] >= self.cfg.promotion_k):
+        elif res["verdict"] == "supported" and verification.involves_group(form) and res["n"] >= self.cfg.promotion_k:
             self._promote(c, form, res, j)
 
     # ================================================================== consolidate: verified generalizations
@@ -514,14 +492,8 @@ class Analyzer:
 
     # ================================================================== monitor and judge: attempts
     def _on_attempt(self, a: Node) -> None:
-        known, failed = a.data.get("known", []), a.data.get("failed", [])
-        if known or failed:
-            self._judge("diagnosis", "repeated_proposals", a.id, f"{a.author} proposed {len(known)} already computed "
-                        f"and {len(failed)} already failed {DOMAIN.entity}(s): {', '.join((known + failed)[:8])}",
-                        "observation", "workflow", judges=[a.id])
         away = self._moving_away(a)
-        if self.llm is not None and _intent(a).strip():
-            self._defer("goal_check", a.id, attempt=a.id, moving_away=away)
+        self._defer("goal_check", a.id, attempt=a.id, moving_away=away)
 
     def _score(self, a: Node) -> float | None:
         """How close an iteration's own reliable results are to the goal: the mean of their scores."""
@@ -627,12 +599,8 @@ class Analyzer:
         if b is None or self.s.by_key("S4", f"proc|{p['key']}") or not active(self.s, b):
             return
         fails = self._failures(p["failure_class"], p["feature"])[:10]
-        facts = [f for f in self.s.all("S4", ("fact",)) if f.id != b.id and active(self.s, f)
-                 and (p["feature"] is None or f.data.get("feature") == p["feature"])][:10]
         d = self._llm_json(DRAFT_PROCEDURE, f"Failure boundary: {b.text}\nFailures:\n"
-                           + "\n".join(f"- {o.text}: {o.data['error'][:200]}" for o in fails)
-                           + "\nEstablished knowledge:\n" + ("\n".join(f"- [{f.id}] {f.text}" for f in facts)
-                                                            or "- none"))
+                           + "\n".join(f"- {o.text}: {o.data['error'][:200]}" for o in fails))
         if not d.get("actions"):
             self.s.r.srem(self._k("queued"), f"draft|{p['key']}")        # an unusable draft may be asked again
             return
@@ -644,18 +612,35 @@ class Analyzer:
         self.s.link(proc.id, b.id, "DERIVED_FROM", ME)
         if p["feature"]:
             self.s.link(proc.id, self.s.feature(p["feature"]), "ABOUT", ME)
-        for fid in d.get("justified_by") if isinstance(d.get("justified_by"), list) else []:
-            if isinstance(fid, str) and fid in {f.id for f in facts}:
-                self.s.link(proc.id, fid, "JUSTIFIED_BY", ME, "llm")
+
+    def _intent(self, a: Node) -> tuple[str, list[dict]] | None:
+        """The plan and conclusions of the agent's iteration, as its LLM calls recorded them in Flowcept: the last plan
+        before the iteration's proposals and the conclusions written after them. None while not received."""
+        h = self.s.r.hgetall(self._k("intent", a.author))
+        t0, t1 = a.data.get("proposed_at") or 0.0, a.created_at
+        concl_t = float(h.get("conclusion_t") or 0)
+        if not h.get("conclusion") or not (t0 <= concl_t <= t1 + 5):   # the conclude call precedes the attempt
+            return None
+        text = f"{h.get('plan', '')}\n{h['conclusion']}"
+        prov = [{"task_id": h[k], "subtype": "llm_call"} for k in ("plan_task", "conclusion_task") if h.get(k)]
+        return text, prov
 
     def _task_goal_check(self, p: dict) -> None:
-        """The LLM reads an iteration's plan and conclusions against the goal. A drift it reports is kept only when
-        the sentence it quotes is in the agent's own text: then a judgment (hypothesis) and the goal recalled to the
-        agent. The same reading assesses the goal reminders the agent received before this iteration."""
+        """The LLM reads an iteration's plan and conclusions, taken from the provenance, against the goal. A drift it
+        reports is kept only when the sentence it quotes is in the agent's own text: then a judgment (hypothesis),
+        referring to the LLM calls it was read from, and the goal recalled to the agent. The same reading assesses
+        the goal reminders the agent received before this iteration."""
         a = self.s.get(p["attempt"])
         if a is None:
             return
-        goal, text = self.s.goal() or self.cfg.goal, _intent(a)
+        got = self._intent(a)
+        if got is None:
+            if time.time() - a.created_at < INTENT_WAIT_S:
+                raise LookupError("the provenance of this iteration has not arrived yet")   # retried later
+            self._stat("goal_checks_without_provenance")
+            return
+        text, prov = got
+        goal = self.s.goal() or self.cfg.goal
         away = f"\nObservation: {self.s.get(p['moving_away']).text}" if p.get("moving_away") else ""
         ans = self._llm_json(GOAL_CHECK, f"Campaign goal: {goal}{away}\n\nAgent {a.author}, iteration "
                              f"{a.data.get('iteration')}:\n{text}", with_goal=False)
@@ -672,7 +657,7 @@ class Analyzer:
         jid, new = self._judge("diagnosis", "goal_drift", a.id, f"{a.author} may no longer pursue the campaign goal: "
                                f"\"{quote}\" ({_as_text(ans.get('reason'))})", "hypothesis", "workflow",
                                judges=[a.id], based_on=[p["moving_away"]] if p.get("moving_away") else [],
-                               data={"quote": quote})
+                               data={"quote": quote}, prov=prov)
         if new and not any(g.data["check"].get("goal_drift") for g in self.s.pending_guidance(a.author)):
             self._guide(f"Your plan or conclusions say: \"{quote}\". This may go against the campaign goal: {goal}. "
                         f"Choose your next {DOMAIN.entities} for that goal.", "workflow", "hypothesis", [jid],
@@ -694,133 +679,53 @@ class Analyzer:
                         f"applied {not drift}, effective {effective}", "observation", None, judges=[gid],
                         based_on=[a.id], data={"agent": a.author, "applied": not drift, "effective": effective})
 
-    # ================================================================== monitor: provenance stream
+    # ================================================================== provenance: what the agents read and wrote
     def _on_provenance(self, rec: dict) -> None:
-        if "provenance" not in self.cfg.analysis_sources:
+        """A record of an agent's LLM call (Flowcept): its answer gives the agent's plan or conclusions (intent),
+        and may use a result the memory holds as unreliable (consumption)."""
+        if rec.get("subtype") != "llm_call":
             return
-        sub = rec.get("subtype")
-        if is_computation(rec) and sub == "parsl_task":
-            key = DOMAIN.canonical(entity_of(rec) or "")
-            if key and rec.get("task_id"):
-                self.s.r.sadd(self._k("prov_tasks", key), rec["task_id"])
-                if self.s.r.scard(self._k("prov_tasks", key)) > 1:
-                    obs = self.s.by_key("S1", key)
-                    if obs:
-                        self._redundancy(obs[0])
-        elif sub == "llm_call":                   # agent telemetry: calls, latency, calls without tool calls
-            meta = as_dict(rec.get("custom_metadata"))
-            node = meta.get("node") or "unknown"
-            self._stat(f"llm_calls_{node}")
-            if isinstance(meta.get("elapsed_ms"), (int, float)):
-                self._stat(f"llm_ms_{node}", meta["elapsed_ms"])
-            if as_dict(rec.get("used")).get("has_tools") and not as_dict(rec.get("generated")).get("tool_calls"):
-                self._stat("llm_without_tool_calls")
-        if str(rec.get("status", "")) == "ERROR":
-            self._stat(f"task_errors_{rec.get('activity_id')}")
+        meta = as_dict(rec.get("custom_metadata"))
+        agent, node = meta.get("agent"), meta.get("node")
+        answer = str(as_dict(rec.get("generated")).get("response") or "")
+        if not agent or not answer:
+            return
+        t = as_float(rec.get("ended_at")) or time.time()
+        if node in PLAN_NODES or node == "conclude":
+            part = "conclusion" if node == "conclude" else "plan"
+            self.s.r.hset(self._k("intent", agent), mapping={part: answer[:EXCERPT], f"{part}_t": t,
+                                                              f"{part}_task": rec.get("task_id") or ""})
+        self._consumed(agent, node, answer, rec)
 
-    # ================================================================== post-execution report
-    def post_execution(self) -> dict:
-        """After a run: provenance summary (Flowcept's own analysis functions), the spaces, judgments by rule,
-        consolidated knowledge with its record, guidance outcomes, coordination and telemetry."""
-        if self.source is not None:
-            for rec in self.source.poll():
-                self._on_provenance(rec)
-        records = self.index.records()
-        report: dict = {"namespace": self.s.ns, "campaign_id": self.cfg.campaign_id}
-        try:
-            from flowcept.agents.prov_analysis import core as pa
-            report["provenance_summary"] = {k: v for k, v in pa.summarize_execution(records).items()
-                                            if k != "activities"}
-            report["provenance_errors"] = pa.analyze_errors(records)
-        except Exception as exc:  # noqa: BLE001
-            report["provenance_summary_error"] = str(exc)
-        comps = [r for r in records if is_computation(r) and r.get("subtype") == "parsl_task"] or \
-                [r for r in records if is_computation(r)]
-        per_entity = Counter(DOMAIN.canonical(entity_of(r) or "") for r in comps)
-        report["computations"] = {"total": len(comps), "distinct_entities": len(per_entity),
-                                  "redundant": sum(n - 1 for n in per_entity.values() if n > 1)}
-        report["spaces"] = {s: self.s.count(s) for s in ("S1", "S2", "S3", "S4", "S5")}
-        js = self.s.all("S3")
-        report["judgments"] = dict(Counter(f"{j.kind}:{j.data['rule']}" for j in js))
-        report["findings"] = [{"id": j.id, "rule": j.data["rule"], "text": j.text, "kind": j.kind,
-                               "problem_type": j.data.get("problem_type"), "status": j.data["epistemic_status"]}
-                              for j in js if j.kind in ("diagnosis", "explanation", "retraction")]
-        report["consolidated"] = [{"id": n.id, "type": n.type, "text": n.text, "active": active(self.s, n),
-                                   "record": track_record(self.s, n.id)} for n in self.s.all("S4")]
-        gs = self.s.all("S5")
-        assessed = [j for j in js if j.kind == "assessment"]
-        report["guidance"] = {"created": len(gs), "delivered": sum(1 for g in gs if self.s.deliveries(g.id)),
-                              "assessed": len(assessed),
-                              **{f"{k}_{v}": sum(1 for j in assessed if j.data.get(k) is b)
-                                 for k in ("applied", "effective") for v, b in (("yes", True), ("no", False))}}
-        waits = [json.loads(f.get("payload") or "{}") for _, f in self.s.r.xrange(self.s._k("ops"))
-                 if f.get("event") == "waited"]
-        report["coordination"] = {"waits": len(waits), **{o: sum(1 for w in waits if w.get("outcome") == o)
-                                                          for o in ("result", "failure", "computes")}}
-        report["edges"] = self.g.count_by_type()
-        report["telemetry"] = {k: v for k, v in self.s.r.hgetall(self.stats_key).items()}
-        return report
-
-
-def write_report(report: dict, out_dir: str) -> str:
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"analysis_{int(time.time())}.json")
-    with open(path, "w") as fh:
-        json.dump(report, fh, indent=1, default=str)
-    lines = [f"# Post-execution analysis ({report.get('namespace')})", "",
-             f"- spaces: {report.get('spaces')}", f"- edges: {report.get('edges')}",
-             f"- computations: {report.get('computations')}", f"- coordination: {report.get('coordination')}",
-             f"- guidance: {report.get('guidance')}", f"- judgments: {report.get('judgments')}", "", "## Findings", ""]
-    lines += [f"- [{f['kind']} / {f['problem_type']} / {f['status']}] {f['text']}" for f in report.get("findings", [])]
-    lines += ["", "## Consolidated knowledge (S4)", ""] + [
-        f"- {c['type']} {'(active)' if c['active'] else '(withdrawn)'}: {c['text']} {c['record'] or ''}"
-        for c in report.get("consolidated", [])]
-    with open(path[:-5] + ".md", "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    return path
-
-
-def latest_campaign(pattern: str) -> str | None:
-    """Campaign of the most recently written Flowcept file."""
-    import glob as _glob
-    for path in sorted(_glob.glob(pattern), key=os.path.getmtime, reverse=True):
-        for line in open(path, encoding="utf-8"):
-            try:
-                c = json.loads(line).get("campaign_id")
-            except ValueError:
+    def _consumed(self, agent: str, node: str | None, answer: str, rec: dict) -> None:
+        """An unreliable result used in an agent's answer: the agent is asked once to reassess what it drew from it.
+        The memory knows the result is unreliable; only the provenance shows who used it, and where."""
+        for spelling, oid in self.s.r.hgetall(self._k("flagged_spelling")).items():
+            if not re.search(rf"(?<![{_SMILES_CHAR}]){re.escape(spelling)}(?![{_SMILES_CHAR}])", answer):
                 continue
-            if c:
-                return c
-    return None
+            o = self.s.get(oid)
+            if o is None or not self.s.r.sadd(self._k("reassess"), f"{agent}|{oid}"):
+                continue
+            why = flag_of(self.s, o) or "not reliable"
+            jid, _ = self._judge("diagnosis", "unreliable_result_used", f"{agent}|{oid}",
+                                 f"{agent} used the unreliable result {o.text} in its {node or 'LLM'} answer ({why})",
+                                 "observation", "data_quality", judges=[oid], based_on=[oid],
+                                 prov=[{"task_id": rec.get("task_id"), "subtype": "llm_call"}])
+            self._guide(f"Your {node or 'last'} answer uses the result {o.text}, which is not reliable ({why}). "
+                        "Reassess what you concluded from it.", "data_quality", "observation", [jid], agent,
+                        {"reassess_obs": [oid]})
 
 
-def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Provenance and memory analysis agent")
-    ap.add_argument("--post", action="store_true", help="post-execution report, then exit")
-    ap.add_argument("--out", default="results/analysis", help="where the post-execution report is written")
-    ap.add_argument("--jsonl", default=None, help="Flowcept JSONL files to read (glob)")
-    ap.add_argument("--campaign", default=os.environ.get("PGMEM_CAMPAIGN"),
-                    help="campaign to analyze after execution (default: the latest one in the JSONL files)")
-    args = ap.parse_args(argv)
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     cfg = Config.from_env()
-    if cfg.mode == "off":
-        cfg.mode = "full"                        # the analysis agent is only started when it is wanted
+    cfg.mode = "full"                            # the analysis agent is only started with the full memory
     store = MemoryStore.connect(cfg.redis_host, cfg.redis_port, cfg.namespace)
     store.set_goal(cfg.goal)
-    campaign = args.campaign or (latest_campaign(args.jsonl or cfg.jsonl_glob) if args.post else None)
-    cfg.campaign_id = campaign
-    kind = "none" if "provenance" not in cfg.analysis_sources else ("jsonl" if args.post else cfg.provenance_source)
-    source = make_source(kind, cfg.redis_host, cfg.redis_port, args.jsonl or cfg.jsonl_glob, campaign,
-                         online=not args.post)
-    an = Analyzer(store, cfg, source=source)
-    if args.post:
-        an.count_provenance = False
-        while an.step(block_ms=0, retry_idle_ms=0):
-            pass
-        print("report:", write_report(an.post_execution(), args.out))
-        return
-    an.run_forever()
+    source = make_source(cfg.redis_host, cfg.redis_port)
+    if source is None:
+        log.warning("Flowcept does not publish online: the analysis agent works from the memory only")
+    Analyzer(store, cfg, source=source).run_forever()
 
 
 if __name__ == "__main__":

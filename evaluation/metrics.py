@@ -255,7 +255,6 @@ def run_metrics(run_dir: str) -> dict:
               "procedure_effective": sum(1 for j in on_proc if j["data"].get("effective") is True),
               "procedure_not_effective": sum(1 for j in on_proc if j["data"].get("effective") is False),
               "procedures_withdrawn": sum(1 for p in procs if x.retracted(p["id"])),
-              "procedures_justified": sum(1 for p in procs if x.targets(p["id"], "JUSTIFIED_BY")),
               "facts_failure_boundary": sum(1 for f in facts if f["kind"] == "failure_boundary"),
               "facts_feature_effect": sum(1 for f in facts if f["kind"] == "feature_effect"),
               "facts_group_statement": sum(1 for f in facts if f["kind"] == "group_statement"),
@@ -279,7 +278,10 @@ def run_metrics(run_dir: str) -> dict:
     m["statements"] = len(claims)
     m["statements_on_corrupted_results"] = len(on_corrupted)
     m["statements_on_corrupted_flagged"] = sum(1 for c in on_corrupted if is_flagged(c))
-    m["indirectly_flagged"] = sum(1 for j in x.judgments(kind="retraction"))
+    m["retractions"] = len(x.judgments(kind="retraction"))
+    # provenance: unreliable results the agents used in their LLM answers, found in Flowcept's records
+    m["unreliable_results_used"] = len(x.judgments("unreliable_result_used"))
+    m["goal_checks_without_provenance"] = int(st("goal_checks_without_provenance"))
 
     # ---------------------------------------------------------------- diagnostic accuracy (analysis agent runs)
     if meta["condition"].startswith("full"):
@@ -289,8 +291,7 @@ def run_metrics(run_dir: str) -> dict:
         for j in x.judgments():
             k = j["key"]
             by_rule[j["data"]["rule"]].add(obs_key.get(k) or att_key.get(k) or k)
-        acc = {"redundant_computation": prf({k for k, n in (per_key + invalid).items() if n > 1},
-                                            by_rule["redundant_computation"])}
+        acc = {}
         names = {smarts: name for name, smarts in chem.FEATURES.items()}
         failing = {t["_key"] for t in comps if not t["_ok"]}
         truth = {f"scf_not_converged|{names[s]}" for s in meta.get("motifs") or []
@@ -304,18 +305,11 @@ def run_metrics(run_dir: str) -> dict:
                                                     and not f["key"].endswith("|*")})
         not_converged = {t["_key"] for t in comps if t["_ok"]
                          and as_dict(as_dict(t.get("generated")).get("conditions")).get("converged") is False}
-        acc["invalid_artifact"] = prf(not_converged, by_rule["unreliable_result"])
+        acc["unreliable_result"] = prf(not_converged, by_rule["unreliable_result"])
         revealed = set(by_rule["anomalous_value"]) | {
             obs_key[t] for j in x.judgments(kind="verdict") if j["data"].get("verdict") == "contradicted"
             for t in x.targets(j["id"], "CONTRADICTED_BY") if t in obs_key}
         acc["corrupted_result"] = prf({k for k in offsets if any(k == kk for kk, _ in values)}, revealed)
-        truth_prop = set()
-        for ev in events:
-            if ev["event"] == "proposals":
-                p, t = ev["payload"], ev["t"]
-                if any(k in ended and ended[k] < t for k in p.get("keys", [])):
-                    truth_prop.add(f"{p['agent']}|{p.get('iteration')}")
-        acc["repeated_proposals"] = prf(truth_prop, by_rule["repeated_proposals"])
         confirmed = x.judgments("confirmed_cause")
         m["confirmed_cause_findings"] = len(confirmed)
         m["confirmed_cause_correct"] = (sum(1 for j in confirmed if not chem.parses(j["key"])) / len(confirmed)
@@ -527,6 +521,7 @@ MECHANISM_COLUMNS = [
     ("facts promoted: boundaries / group statements", ("facts_failure_boundary", "facts_group_statement")),
     ("facts withdrawn", "facts_withdrawn"), ("first fact (s)", "first_consolidation_after_s"),
     ("facts traced to Flowcept tasks", "fact_traceability"), ("observations traced", "traceability"),
+    ("unreliable results used by agents (provenance)", "unreliable_results_used"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("analysis time share", "analysis_time_share"),
     ("LLM task wait (s)", "analysis_task_wait_s"),
 ]
@@ -558,7 +553,7 @@ RETRIEVAL_COLUMNS = [
 ] + [(f"found by {c} (scheduled)", f"retrieved_scheduled_by_{c}") for c in CHANNELS]
 KNOWLEDGE_COLUMNS = [
     ("statements on corrupted / flagged", ("statements_on_corrupted_results", "statements_on_corrupted_flagged")),
-    ("flagged through the graph", "indirectly_flagged"),
+    ("retractions", "retractions"),
     ("statements verified", "statements_verified"), ("checkable", "statements_checkable"),
     ("supported", "verdict_supported"), ("contradicted", "verdict_contradicted"),
     ("inconclusive", "verdict_inconclusive"), ("contradicted with true values", "statements_contradicted_by_true_values"),
@@ -649,7 +644,7 @@ def main(argv: list[str] | None = None) -> None:
         lines += _table("Outcomes", SUMMARY_COLUMNS, groups, s)
         lines += _table("Memory, guidance and procedures (conditions with a memory)", MEMORY_COLUMNS, groups, s,
                         only=has("traceability"))
-        lines += _table("Retrieval (conditions with the structured memory)", RETRIEVAL_COLUMNS, groups, s,
+        lines += _table("Retrieval (full)", RETRIEVAL_COLUMNS, groups, s,
                         only=has("retrieval_precision_scheduled"))
         lines += _table("Knowledge maintenance and verdicts", KNOWLEDGE_COLUMNS, groups, s,
                         only=has("statements_verified"))

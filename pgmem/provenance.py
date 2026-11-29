@@ -1,20 +1,15 @@
 """
-Adapter to Flowcept, the single source of truth for execution provenance. Nothing read here is stored in memory:
-memory entries keep ProvRefs, and the analysis agent resolves them through this adapter when it needs details.
-
-Sources (all verified against the Flowcept used by GAIED, see tests):
-  JsonlProvenance    the buffer files Flowcept dumps at the end of a run (GAIED's default, offline mode)
-  StreamProvenance   the Redis pub/sub channel Flowcept publishes to in online mode (mq.enabled, db_flush_mode online);
-                     records are kept in a bounded in-process window only, for traversal, never persisted
+Adapter to Flowcept, the single source of truth for execution provenance. The memory keeps references to Flowcept
+tasks (each observation carries the task id of its computation); this adapter gives the analysis agent the records
+Flowcept publishes online, on its Redis channel (mq enabled, db_flush_mode online: the "interception" channel of
+GAIED's deployment). Nothing read here is copied into the memory.
 """
 from __future__ import annotations
 
 import ast
-import glob
 import json
 import os
 import threading
-from collections import OrderedDict
 
 from .domain import DOMAIN
 
@@ -49,102 +44,9 @@ def entity_of(rec: dict) -> str | None:
     return DOMAIN.entity_of(rec)
 
 
-def is_computation(rec: dict) -> bool:
-    """A computation of the domain's quantity (its tool call or its task)."""
-    return DOMAIN.computation is not None and rec.get("activity_id") == DOMAIN.computation \
-        and rec.get("subtype") in ("tool_call", "parsl_task")
-
-
 def is_relevant(rec: dict) -> bool:
     """Event filtering: only the records the analysis agent uses."""
     return rec.get("type") in (None, "task") and rec.get("subtype") in RELEVANT_SUBTYPES
-
-
-class ProvenanceIndex:
-    """Bounded window of provenance records, indexed by task id, with the traversal the analysis agent needs."""
-
-    def __init__(self, max_records: int = 20000) -> None:
-        self.by_id: OrderedDict[str, dict] = OrderedDict()
-        self.max = max_records
-        self.lock = threading.Lock()
-
-    def add(self, rec: dict) -> bool:
-        tid = rec.get("task_id")
-        if not tid:
-            return False
-        with self.lock:
-            new = tid not in self.by_id
-            self.by_id[tid] = {**self.by_id.get(tid, {}), **rec}
-            while len(self.by_id) > self.max:
-                self.by_id.popitem(last=False)
-        return new
-
-    def get(self, task_id: str) -> dict | None:
-        return self.by_id.get(task_id)
-
-    def records(self) -> list[dict]:
-        with self.lock:
-            return list(self.by_id.values())
-
-    def computations(self) -> list[dict]:
-        return [r for r in self.records() if is_computation(r)]
-
-    def downstream(self, task_id: str) -> list[dict]:
-        """Tasks that may have used the output of `task_id`: its children (parent_task_id), and, because GAIED keeps
-        results in the agent's LangGraph state, the later LangGraph nodes of the agent's graph workflow (found
-        through the tool_call record of the same entity)."""
-        src = self.get(task_id)
-        if src is None:
-            return []
-        recs = self.records()
-        out = {r["task_id"]: r for r in recs if r.get("parent_task_id") == task_id}
-        ent, end = entity_of(src), as_float(src.get("ended_at")) or 0.0
-        graph_wfs = {r.get("workflow_id") for r in recs if r.get("subtype") == "tool_call" and entity_of(r) == ent
-                     and r.get("campaign_id") == src.get("campaign_id")}
-        if src.get("subtype") == "tool_call":
-            graph_wfs.add(src.get("workflow_id"))
-        for r in recs:
-            if (r.get("subtype") == "langgraph_node" and r.get("workflow_id") in graph_wfs
-                    and (as_float(r.get("started_at")) or 0.0) >= end):
-                out[r["task_id"]] = r
-        return sorted(out.values(), key=lambda r: as_float(r.get("started_at")) or 0.0)
-
-
-class JsonlProvenance:
-    """Flowcept buffer files. With `campaign_id`, only the files of that campaign."""
-
-    def __init__(self, pattern: str = "output/flowcept_buffer_*.jsonl", campaign_id: str | None = None,
-                 skip_existing: bool = False) -> None:
-        self.pattern, self.campaign_id = pattern, campaign_id
-        self.index = ProvenanceIndex()
-        self._offsets: dict[str, int] = {}
-        if skip_existing:            # online use: files of earlier campaigns are not new events
-            for path in glob.glob(pattern):
-                self._offsets[path] = os.path.getsize(path)
-
-    def poll(self) -> list[dict]:
-        """New relevant records since the last call (files are re-read from where they were left)."""
-        new = []
-        for path in sorted(glob.glob(self.pattern)):
-            start = self._offsets.get(path, 0)
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    fh.seek(start)
-                    for line in fh:
-                        if not line.strip():
-                            continue
-                        try:
-                            rec = json.loads(line)
-                        except ValueError:
-                            continue
-                        if self.campaign_id and rec.get("campaign_id") not in (None, self.campaign_id):
-                            continue
-                        if is_relevant(rec) and self.index.add(rec):
-                            new.append(rec)
-                    self._offsets[path] = fh.tell()
-            except OSError:
-                continue
-        return new
 
 
 class StreamProvenance:
@@ -154,7 +56,7 @@ class StreamProvenance:
         import msgpack
         import redis
         self._msgpack = msgpack
-        self.index = ProvenanceIndex()
+        self._seen: set[tuple] = set()           # Flowcept publishes a task more than once (start, end)
         self._pending: list[dict] = []
         self._lock = threading.Lock()
         self._r = redis.Redis(host=host, port=port)
@@ -177,7 +79,11 @@ class StreamProvenance:
                 rec = self._msgpack.loads(m["data"])
             except Exception:  # noqa: BLE001
                 continue
-            if isinstance(rec, dict) and is_relevant(rec) and self.index.add(rec):
+            if not isinstance(rec, dict) or not is_relevant(rec) or not rec.get("task_id"):
+                continue
+            key = (rec["task_id"], str(rec.get("status")))
+            if key not in self._seen:
+                self._seen.add(key)
                 with self._lock:
                     self._pending.append(rec)
 
@@ -202,18 +108,11 @@ def flowcept_online(settings_path: str | None = None) -> bool:
     return bool((s.get("mq") or {}).get("enabled")) and (s.get("project") or {}).get("db_flush_mode") == "online"
 
 
-def make_source(kind: str, redis_host: str, redis_port: int, jsonl_glob: str, campaign_id: str | None,
-                online: bool = True):
-    """auto: the online stream when Flowcept publishes online, else the JSONL files."""
-    if kind == "none":
+def make_source(redis_host: str, redis_port: int) -> "StreamProvenance | None":
+    """Flowcept's online channel, on the broker of the Flowcept settings in use; None when Flowcept does not
+    publish online (the analysis agent then works from the memory alone)."""
+    if not flowcept_online():
         return None
-    if kind == "stream" or (kind == "auto" and flowcept_online()):
-        s = os.environ.get("FLOWCEPT_SETTINGS_PATH")
-        host, port = redis_host, redis_port
-        if s and os.path.exists(s):
-            import yaml
-            mq = (yaml.safe_load(open(s)) or {}).get("mq") or {}
-            host, port = mq.get("host", host), int(mq.get("port", port))
-        return StreamProvenance(host, port)
-    return JsonlProvenance(jsonl_glob, campaign_id, skip_existing=online)
-
+    import yaml
+    mq = (yaml.safe_load(open(os.environ["FLOWCEPT_SETTINGS_PATH"])) or {}).get("mq") or {}
+    return StreamProvenance(mq.get("host", redis_host), int(mq.get("port", redis_port)))

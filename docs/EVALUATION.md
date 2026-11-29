@@ -3,68 +3,38 @@
 Controlled evaluation of `pgmem` with GAIED as the case study. The design is in `evaluation/config.py`, the runner in
 `evaluation/run_series.py`, the metrics in `evaluation/metrics.py`.
 
-## The paper's question
+## The question
 
 Does a provenance-grounded memory with code-verified knowledge let a team of agents learn from its own experience
-(`motif_failures`) without propagating wrong knowledge (`corrupted_results`)? `main` compares the original GAIED
-(`off`), a plain shared cache of results (`basic`) and pgmem (`full`) on these two scenarios. `summary.md` gives, per
-scenario, the results table (wasted computations, adaptation to the failing motif, integrity of knowledge built on
-corrupted results) and the mechanism table for `full` (guidance delivered, applied and effective; facts promoted and
-withdrawn; facts traced to Flowcept tasks; overhead of the analysis agent). The other conditions, scenarios and
-ablations stay available for reviewers' questions; they are not part of the main series.
+without propagating wrong knowledge? Two scenarios, one for each half of the question, and three conditions.
 
 ## Conditions
 
-| | `off` | `basic` | `structured` | `full` |
-|---|---|---|---|---|
-| Observations shared and reused (S1), per-molecule lock | | yes | yes | yes |
-| Team's computed molecules listed at experiment selection | | yes | yes, with failures | yes, with failures |
-| Experiences written by the agents (S2: attempts, statements), relations | | | yes | yes |
-| Routed memory sections in `plan`, `critique`, `update`; `query_memory` tool | | | yes (S1, S2) | yes (S1-S5) |
-| Analysis agent: judgments (S3), consolidation (S4), guidance (S5) | | | | yes |
+| | `off` | `basic` | `full` |
+|---|---|---|---|
+| Observations shared and reused, per-molecule lock | | yes | yes |
+| Team's computed molecules listed at experiment selection | | yes | yes, with failures |
+| Experiences written by the agents (S2), routed memory sections in `plan`, `critique`, `update`, `query_memory` | | | yes |
+| Analysis agent reading the memory and Flowcept: judgments (S3), consolidation (S4), guidance (S5) | | | yes |
 
-`structured` and `full` differ only by the analysis agent and the spaces it writes.
-
-Ablations of `full`:
-
-| Ablation | What is removed or changed |
-|---|---|
-| `full-no-graph` | the graph channel of retrieval |
-| `full-no-semantic` | the semantic (embedding) channel |
-| `full-scheduled-only` | the `query_memory` tool: memory only at fixed points |
-| `full-no-consolidation` | no promotion to S4: judgments and guidance only (does consolidated knowledge help?) |
-| `full-no-routing` | every node reads every section (does routing by node help?) |
-| `full-direct-impact` | the analysis agent follows what rests on a node one step only (`PGMEM_ANALYSIS_DEPTH=1`) |
-| `full-memory-only` | the analysis agent does not read provenance |
-| `full-provenance-only` | the analysis agent does not analyze memory events (the judgement of guidance is kept) |
+`off` is the original GAIED; `basic` is a plain shared cache of results, the answer to "is the gain only from sharing
+results?".
 
 ## Scenarios
 
-Two agents per campaign. Faults are injected by `evaluation/faults.py`; the failure message is xTB's ordinary one and
-nothing about the injection reaches the provenance or the memory, so agents and the analysis agent can only discover
-the patterns. Each computation and each fault is logged as ground truth.
+Two agents per campaign, GAIED's two default seeds. Faults are injected by `evaluation/faults.py`; the failure
+message is xTB's ordinary one and nothing about the injection reaches the provenance or the memory, so the agents and
+the analysis agent can only discover the patterns. Each computation and each fault is logged as ground truth.
 
-| Scenario | Seeds | Iterations | Injected | Situations |
-|---|---|---|---|---|
-| `motif_failures` | different | 5 | molecules with a CF3 group fail; once the agents have completed 4 iterations in total, molecules with a nitro group fail instead (the two most proposed motifs that neither seed carries, in the probe with the paper's model: CF3 31%, nitro 14% of valid proposals) | repeated technical failures, learning from failures, procedures per motif, a procedure that becomes ineffective |
-| `invalid_artifacts` | different | 3 | 30 % of the optimizations are cut after 3 steps (not converged) | invalid or incomplete artifacts and what rests on them |
-| `corrupted_results` | different | 3 | 30 % of the values are shifted by -3 eV | maintenance of knowledge built on corrupted results |
-| `redundant_computations` | the same seed for both agents | 3 | nothing | redundant computations |
+| Scenario | Iterations | Injected | Question |
+|---|---|---|---|
+| `motif_failures` | 5 | molecules with a CF3 group fail; once the agents have completed 4 iterations in total, molecules with a nitro group fail instead (the two most proposed motifs that neither seed carries, in the probe with the paper's model) | does the team learn from its failures, and adapt when the failing motif changes? |
+| `corrupted_results` | 3 | 30 % of the values are shifted by -3 eV | is knowledge built on wrong results flagged and withdrawn, or propagated? |
 
-`corrupted_results` is not a test of contradiction detection between measurements: with a memory a molecule is
-computed once, so no second measurement contradicts the wrong one. What is measured is whether statements resting on
-corrupted results are flagged and how the corrupted values change the verdicts (checked against the true values).
-The switch of `motif_failures` happens after the same number of agent iterations in every condition (the same
-decision budget). Inefficient exploration is measured in every run. Motifs, fractions, offset and switch point are
-parameters of the design.
-
-## Warm start
-
-`python -m evaluation.run_series <series> --warm-start <run>/memory.json` replays the observations (S1) and
-statements (S2) of an earlier run into every memory condition before the agents start; the analysis agent judges and
-consolidates them first (judgments, facts and guidance are derived again, not copied). It tests the use of
-consolidated knowledge without waiting for a memory to fill, the way a memory serves from one campaign to the next.
-Conditions without a memory start empty, as always.
+With a memory a molecule is computed once, so no second measurement contradicts a corrupted one: what is measured is
+whether the corrupted values are flagged (anomaly test), whether what rests on them is flagged and withdrawn, and how
+they change the verdicts (checked against the true values). The switch of `motif_failures` happens after the same
+number of agent iterations in every condition (the same decision budget).
 
 ## Paired runs
 
@@ -75,41 +45,42 @@ the runs diverge, but they start from the same state.
 ## Metrics
 
 Ground truth comes from Flowcept's provenance and the fault log, never from the memory or the analysis agent.
+`summary.md` opens each scenario with two tables.
 
-| Metric | Measure |
+**Results** (every condition):
+
+| Measure | Definition |
 |---|---|
-| Task completion | campaign ended normally; iterations completed; valid results and distinct valid molecules; best ionization energy (true value; secondary) |
-| Redundant computations | xTB computations of a molecule beyond its first; SMILES that RDKit cannot read fail before xTB and are counted apart (attempts, and attempts of one already seen) |
-| Inefficient exploration | proposals of a molecule whose computation had already ended; proposals of molecules the memory had just shown |
-| Repeated technical failures | failed computations of a molecule that had already failed |
-| Learning and adaptation (`motif_failures`) | failing-motif share of the proposals in each half of each phase; failures per phase; old motif's share after the change; computations until the change is diagnosed; old failure guidance delivered after the change |
-| Diagnostic accuracy | precision and recall of each rule against its ground truth (redundant molecules, the injected failing motifs warned at two failures and consolidated at k as failure boundaries, non-converged results, corrupted results revealed by an anomaly flag or a contradiction, iterations with known proposals); correctness of causes confirmed by RDKit. For deterministic rules these mostly verify the implementation. Goal drift has no ground truth: its counts (`goal_drift_detected`, `moving_away_detected`, and `goal_drift_unquoted`, the drifts reported by the LLM whose quote is not in the agent's text) are read with the sentences the diagnoses quote |
-| Consolidation | facts promoted to S4 (failure boundaries, feature effects, group statements), facts withdrawn, time to the first promotion |
-| Procedures | procedures and motifs; procedures justified by facts; shown, assessed, applied, effective, not effective; withdrawn as no longer effective |
-| Interventions | guidance delivered, applied, not applied, effective, not effective (assessment judgments), overall and by the rule that produced it |
-| Knowledge maintenance | statements resting on corrupted results and the share flagged; retractions; verdicts; statements contradicted by the true values; verdicts changed by corrupted results |
-| Retrieval | share of retrieved nodes relevant to the task (scheduled and on demand); nodes found by each channel; contexts per node. An entry is relevant when it is about one of the task's molecules, a similar one (Tanimoto >= 0.4), or a specific motif of them. A structural criterion of the evaluation (chemistry), independent of the retrieval channels, not an expert judgement |
-| Memory use | questions asked to the memory; decisions preceded by a question |
-| Provenance | traceability (memory references resolving to a recorded task); coverage (records received online by the analysis agent / records recorded) |
-| Overhead | campaign duration; LLM calls of the agents and of the analysis agent; analysis time; how long the analysis agent's LLM tasks waited; guidance never delivered; memory size and edges (and those of origin `llm`) |
+| wasted computations | failed computations and repeats of a molecule already computed (provenance) |
+| adaptation (`motif_failures`) | share of the proposals carrying the failing motif in each half of each phase |
+| integrity (`corrupted_results`) | statements resting on a corrupted result, and how many were flagged; verdicts the corrupted values changed |
 
-`summary.md` gives, per scenario and condition, the mean ± standard deviation and, for counts, the 95 % t interval of
-the mean and the range. With few repetitions these are small samples: differences are indications.
+**Mechanism** (`full`): guidance delivered, applied and effective (assessments); facts promoted to S4 (failure
+boundaries, group statements) and withdrawn, time to the first; facts that reach a Flowcept task through the edges
+they rest on (traceability, expected 100 %); unreliable results the agents used in their LLM answers, found in
+Flowcept's records; LLM calls of the analysis agent, its share of the campaign time, the wait of its LLM tasks.
+
+Details below the two tables: completion and best value (true values), failures and repeats, retrieval relevance by
+channel and node, memory use (`query_memory`), verdicts, procedures, diagnostic accuracy of the rules against the
+ground truth (recurring failures and failure boundaries against the injected motifs, unreliable results against the
+non-converged ones, corrupted results revealed by an anomaly flag or a contradiction; for deterministic rules this
+mostly verifies the implementation), goal-drift counts (no ground truth: read with the sentences they quote),
+provenance coverage, memory size.
+
+Mean ± standard deviation over repetitions; for counts also the 95 % t interval of the mean and the range. With five
+repetitions these are small samples: differences are indications.
 
 ## Series
 
 | Series | LLM | Runs | Purpose |
 |---|---|---|---|
-| `smoke` | scripted | 4 scenarios × 12 conditions × 1 = 48 | check that everything runs (under a minute per run) |
-| `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs (a motif the model rarely proposes leaves nothing to learn) |
-| `pilot` | the configured model | 2 × 3 × 1 = 6 | check the paper's scenarios with the real model |
-| `main` | the configured model | 2 × 3 × 5 = 30 | the paper's comparison: `motif_failures` and `corrupted_results`, conditions `off`, `basic`, `full` |
-| `ablations` | the configured model | 4 × 8 × 2 = 64 | contribution of each retrieval channel, on-demand access, consolidation, routing, graph depth, cross-source analysis |
+| `smoke` | scripted | 2 × 3 × 1 = 6 | check that everything runs |
+| `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs |
+| `pilot` | the configured model | 2 × 3 × 1 = 6 | check the scenarios with the real model |
+| `main` | the configured model | 2 × 3 × 5 = 30 | the paper's comparison |
 
-The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai`
-and the variables of `docker/.env`). Each run records its provider, model and embedding model. A campaign makes
-about 50 LLM calls (agents and analysis agent together): with an API, set `LLM_RPM` and `LLM_RPD` to the key's
-quota; a run stopped by an exhausted daily quota is started again when the series is resumed.
+The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai` and the
+variables of `docker/.env`). Each run records its provider, model and embedding model.
 
 ## Running
 

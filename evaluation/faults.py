@@ -6,7 +6,6 @@ it during a run for the "procedure becomes ineffective" scenario). Each fault se
 and/or a deterministic fraction (a hash of the canonical SMILES and a salt, independent of the LLM's proposals):
 
   {"fail":     {"smarts": "C#N", "fraction": 0.3, "salt": "a", "message": "SCF not converged"},
-   "truncate": {"fraction": 0.2, "salt": "b", "steps": 3},          # incomplete artifact: optimization cut short
    "offset":   {"fraction": 0.2, "salt": "c", "value": -3.0}}       # wrong value (contradictory result), in eV
 
 With both "smarts" and "fraction", a molecule must match the pattern and fall in the fraction; with "smarts" only,
@@ -70,19 +69,14 @@ def _log(kind: str, smiles: str, **kw) -> None:
                      + "\n")
 
 
-def before(smiles: str, steps: int) -> int:
-    """Called before the computation: may raise (injected failure) or shorten the optimization."""
+def before(smiles: str) -> None:
+    """Called before the computation: may raise (an injected failure)."""
     f = _load()
     phase = int(f.get("phase", 0))
     _log("computation", smiles, phase=phase)
     if selected(f.get("fail"), smiles):
         _log("failure", smiles, phase=phase, rule=f["fail"].get("smarts") or f["fail"].get("salt"))
         raise RuntimeError(f["fail"].get("message", "SCF not converged"))
-    if selected(f.get("truncate"), smiles):
-        n = int(f["truncate"].get("steps", 3))
-        _log("truncated", smiles, steps=n, phase=phase)
-        return n
-    return steps
 
 
 def after(smiles: str, value: float) -> float:
