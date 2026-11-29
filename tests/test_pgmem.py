@@ -748,6 +748,25 @@ def test_coverage_faults_reach_one_agent_prompt_and_mark_results_unconverged():
         os.environ.pop("PGMEM_FAULTS_LOG")
 
 
+def test_reasoning_on_unreliable_results_is_read_from_the_provenance_in_every_condition():
+    from evaluation.metrics import reasoning_on_unreliable
+    comps = [{"_ok": True, "used": {"smiles": "CCO"}, "ended_at": 10.0,
+              "generated": {"ionization_energy": 12.0, "conditions": {"converged": False}}},
+             {"_ok": True, "used": {"smiles": "CCN"}, "ended_at": 11.0,
+              "generated": {"ionization_energy": 11.0, "conditions": {"converged": True}}}]
+
+    def answer(node, t, text):
+        return {"subtype": "llm_call", "custom_metadata": {"node": node}, "ended_at": t,
+                "generated": {"response": text}}
+    tasks = {1: answer("plan", 5.0, "try CCO"),             # before the result: not counted
+             2: answer("update", 20.0, "CCO is the best so far"),
+             3: answer("critique", 21.0, "CCN looks fine"),
+             4: answer("conclude", 22.0, "CCO reached 12 eV"),   # GAIED shows the value here in every condition
+             5: answer("tool_calling", 23.0, "CCO")}
+    m = reasoning_on_unreliable(comps, tasks)
+    assert (m["unreliable_results"], m["reasoning_after_unreliable"], m["reasoning_citing_unreliable"]) == (1, 2, 1), m
+
+
 def test_every_condition_of_the_evaluation_is_a_valid_configuration():
     from evaluation.config import CONDITIONS, SCENARIOS
     assert "injected" not in json.dumps(SCENARIOS).lower()

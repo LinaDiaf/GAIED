@@ -1,5 +1,6 @@
 """
-End-to-end test of the coverage experiment (evaluation/config.py COVERAGE): for each scenario, GAIED's real agents and
+End-to-end test of the analysis agent's detections (the COVERAGE scenarios of evaluation/config.py, and
+unconverged_results of the main experiment): for each scenario, GAIED's real agents and
 LangGraph workflow, two agents in parallel (the scenario's seeds), the shared memory in full mode, Flowcept online on
 Redis and the analysis agent reading both, with the scenario's faults injected. No model and no xTB:
 LLM_PROVIDER=scripted (which follows the injected instructions) and the xTB stub of test_pgmem_agent_loop.
@@ -110,7 +111,7 @@ def main(argv: list[str]) -> int:
     from evaluation.config import COVERAGE
     install_xtb_stub()
     failed = 0
-    for name in argv or list(COVERAGE):
+    for name in argv or [*COVERAGE, "unconverged_results"]:
         t0 = time.time()
         m = run_scenario(name)
         print(f"{name} ({time.time() - t0:.0f} s): " + ", ".join(

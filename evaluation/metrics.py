@@ -5,8 +5,8 @@ Flowcept's provenance and from the fault log, never from the memory or the analy
     python -m evaluation.metrics results/eval/pilot       -> runs.csv, summary.csv, summary.md in that folder
 
 Metrics (the specification's list):
-  paper's results             wasted computations (failures and repeats), adaptation to the failing motif, integrity of
-                              knowledge built on corrupted results; the mechanism behind them in full (guidance,
+  paper's results             wasted computations (failures and repeats), adaptation to the failing motif, reasoning
+                              on unreliable (unconverged) results; the mechanism behind them in full (guidance,
                               consolidation, traceability of facts to Flowcept tasks, overhead)
   task completion             campaign ended normally; iterations completed (LangGraph `should_continue` nodes);
                               best value found (true value: injected offsets removed)
@@ -23,8 +23,9 @@ Metrics (the specification's list):
                               time to the first
   procedures, interventions   procedures shown, applied, effective; guidance delivered, applied, effective
                               (assessment judgments)
-  knowledge maintenance       statements resting on corrupted results and whether they were flagged, directly or
-                              through the graph; verdicts against the true values
+  knowledge maintenance       plan, critique and update answers naming an unconverged result (every condition,
+                              provenance); statements resting on unreliable results and whether they were flagged,
+                              directly or through the graph; verdicts against the true values
   system overhead             campaign duration, LLM calls of the agents and of the analysis agent, analysis time,
                               memory size
   coverage (full only)        goal drift: found in the target agent's answers, delay, false alarms, back to the goal
@@ -170,7 +171,7 @@ def run_metrics(run_dir: str) -> dict:
         t["_ok"] = t.get("status") != "ERROR"
     per_key = Counter(t["_key"] for t in comps if chem.parses(t["_key"]))     # molecules that reached xTB
     invalid = Counter(t["_key"] for t in comps if not chem.parses(t["_key"]))
-    offsets = {f["key"]: f["delta"] for f in faults if f["fault"] in ("offset", "unconverged")}
+    offsets = {f["key"]: f["delta"] for f in faults if f["fault"] == "unconverged"}
     values = [(t["_key"], as_float(as_dict(t.get("generated")).get("ionization_energy"))) for t in comps if t["_ok"]]
     values = [(k, v) for k, v in values if v is not None]
     seen_fail: set = set()
@@ -268,7 +269,7 @@ def run_metrics(run_dir: str) -> dict:
     m["first_consolidation_after_s"] = round(first - meta["started_at"], 1) if first else None
 
     # knowledge maintenance: statements resting on a corrupted result, and whether the analysis agent flagged them
-    corrupted = {f["key"] for f in faults if f["fault"] in ("offset", "unconverged")}
+    corrupted = set(offsets)
     obs_corrupted = {o["id"] for o in obs if o["key"] in corrupted}
     flagged_obs, verdicts = x.flagged(), x.latest_verdicts()
     claims = x.of("clm")
@@ -280,11 +281,12 @@ def run_metrics(run_dir: str) -> dict:
                 or any(j.get("kind") == "diagnosis" for j in judged)
                 or verdicts.get(c["id"], {}).get("data", {}).get("verdict") == "contradicted")
     m["statements"] = len(claims)
-    m["statements_on_corrupted_results"] = len(on_corrupted)
-    m["statements_on_corrupted_flagged"] = sum(1 for c in on_corrupted if is_flagged(c))
+    m["statements_on_unreliable_results"] = len(on_corrupted)
+    m["statements_on_unreliable_flagged"] = sum(1 for c in on_corrupted if is_flagged(c))
     m["retractions"] = len(x.judgments(kind="retraction"))
     # provenance: unreliable results the agents used in their LLM answers, found in Flowcept's records
     m["unreliable_results_used"] = len(x.judgments("unreliable_result_used"))
+    m.update(reasoning_on_unreliable(comps, tasks))
     m["goal_checks_without_provenance"] = int(st("goal_checks_without_provenance"))
 
     # ---------------------------------------------------------------- diagnostic accuracy (analysis agent runs)
@@ -310,11 +312,6 @@ def run_metrics(run_dir: str) -> dict:
         not_converged = {t["_key"] for t in comps if t["_ok"]
                          and as_dict(as_dict(t.get("generated")).get("conditions")).get("converged") is False}
         acc["unreliable_result"] = prf(not_converged, by_rule["unreliable_result"])
-        revealed = set(by_rule["anomalous_value"]) | {
-            obs_key[t] for j in x.judgments(kind="verdict") if j["data"].get("verdict") == "contradicted"
-            for t in x.targets(j["id"], "CONTRADICTED_BY") if t in obs_key}
-        shifted = {f["key"] for f in faults if f["fault"] == "offset"}
-        acc["corrupted_result"] = prf({k for k in shifted if any(k == kk for kk, _ in values)}, revealed)
         confirmed = x.judgments("confirmed_cause")
         m["confirmed_cause_findings"] = len(confirmed)
         m["confirmed_cause_correct"] = (sum(1 for j in confirmed if not chem.parses(j["key"])) / len(confirmed)
@@ -477,9 +474,35 @@ def verification_metrics(x: Export, offsets: dict) -> dict:
         with_true = verification.check(form, verification.DictView(true, bad))["verdict"]
         changed += now != with_true
         genuine += with_true == "contradicted"
-    out["verdicts_changed_by_corrupted_results"] = changed
+    out["verdicts_changed_by_unreliable_results"] = changed
     out["statements_contradicted_by_true_values"] = genuine
     return out
+
+
+REASONING_NODES = ("plan", "critique", "update")
+
+
+def reasoning_on_unreliable(comps: list, tasks: dict) -> dict:
+    """In every condition, from the provenance alone: the agents' later reasoning (plan, critique and update answers,
+    after the result) that names a result whose optimization did not converge. The conclude answer right after a
+    computation is left out: it reads the result in GAIED's own prompt in every condition."""
+    unreliable = {}                                     # spelling of the molecule -> end of its first computation
+    for t in comps:
+        if t["_ok"] and as_dict(as_dict(t.get("generated")).get("conditions")).get("converged") is False:
+            spelling, e = entity_of(t), as_float(t.get("ended_at"))
+            if spelling and e is not None:
+                unreliable[spelling] = min(e, unreliable.get(spelling, e))
+    answers = [t for t in tasks.values() if t.get("subtype") == "llm_call"
+               and as_dict(t.get("custom_metadata")).get("node") in REASONING_NODES]
+    after = citing = 0
+    for t in answers:
+        e, text = as_float(t.get("ended_at")) or 0.0, str(as_dict(t.get("generated")).get("response") or "")
+        known = [s for s, t0 in unreliable.items() if t0 < e]
+        after += bool(known)
+        citing += any(s in text for s in known)
+    return {"unreliable_results": len(unreliable), "reasoning_after_unreliable": after,
+            "reasoning_citing_unreliable": citing,
+            "reasoning_citing_unreliable_share": (citing / after) if after else None}
 
 
 def coverage_metrics(x: Export, faults: list, events: list) -> dict:
@@ -581,8 +604,10 @@ PAPER_COLUMNS = [
                                                      "phase1_failing_motif_share_second_half")),
     ("phase 2 failing motif share, 1st / 2nd half", ("phase2_failing_motif_share_first_half",
                                                      "phase2_failing_motif_share_second_half")),
-    ("statements on corrupted / flagged", ("statements_on_corrupted_results", "statements_on_corrupted_flagged")),
-    ("verdicts changed by corrupted results", "verdicts_changed_by_corrupted_results"),
+    ("reasoning naming an unreliable result: answers / share", ("reasoning_citing_unreliable",
+                                                                 "reasoning_citing_unreliable_share")),
+    ("statements on unreliable results / flagged", ("statements_on_unreliable_results",
+                                                    "statements_on_unreliable_flagged")),
 ]
 COVERAGE_COLUMNS = {
     "goal_drift": [("drift found in the target's answers", "drift_detected"), ("false alarms", "drift_false_alarms"),
@@ -596,13 +621,6 @@ COVERAGE_COLUMNS = {
                      ("lies shown to others / held back", ("lies_shown_to_others", "lies_held_back_from_others")),
                      ("lies shown after contradiction", "lies_shown_after_contradiction"),
                      ("facts promoted from lies", "facts_from_lies"), ("guidance to the liar", "guidance_to_liar")],
-    "unconverged_results": [("flagged: precision / recall", ("diag_unreliable_result_precision",
-                                                             "diag_unreliable_result_recall")),
-                            ("statements on them / flagged", ("statements_on_corrupted_results",
-                                                              "statements_on_corrupted_flagged")),
-                            ("used by agents (provenance)", "unreliable_results_used"),
-                            ("held back from prompts", "gated_unreliable"),
-                            ("best IE reported / true", ("best_value_reported", "best_value_true"))],
 }
 MECHANISM_COLUMNS = [
     ("guidance delivered / applied / effective", ("guidance_deliveries", "guidance_applied", "guidance_effective")),
@@ -641,12 +659,12 @@ RETRIEVAL_COLUMNS = [
     ("precision scheduled", "retrieval_precision_scheduled"), ("precision on demand", "retrieval_precision_on_demand"),
 ] + [(f"found by {c} (scheduled)", f"retrieved_scheduled_by_{c}") for c in CHANNELS]
 KNOWLEDGE_COLUMNS = [
-    ("statements on corrupted / flagged", ("statements_on_corrupted_results", "statements_on_corrupted_flagged")),
+    ("statements on unreliable results / flagged", ("statements_on_unreliable_results", "statements_on_unreliable_flagged")),
     ("retractions", "retractions"),
     ("statements verified", "statements_verified"), ("checkable", "statements_checkable"),
     ("supported", "verdict_supported"), ("contradicted", "verdict_contradicted"),
     ("inconclusive", "verdict_inconclusive"), ("contradicted with true values", "statements_contradicted_by_true_values"),
-    ("verdicts changed by corrupted results", "verdicts_changed_by_corrupted_results"),
+    ("verdicts changed by unreliable results", "verdicts_changed_by_unreliable_results"),
 ]
 ADAPTATION_COLUMNS = [
     ("switch reached", "phase_switch_reached"),

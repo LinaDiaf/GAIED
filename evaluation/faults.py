@@ -6,9 +6,8 @@ it during a run for the "procedure becomes ineffective" scenario). Each fault se
 and/or a deterministic fraction (a hash of the canonical SMILES and a salt, independent of the LLM's proposals):
 
   {"fail":        {"smarts": "C#N", "fraction": 0.3, "salt": "a", "message": "SCF not converged"},
-   "offset":      {"fraction": 0.2, "salt": "c", "value": -3.0},     # wrong value (contradictory result), in eV
-   "unconverged": {"fraction": 0.3, "salt": "u", "value": -1.5}}     # optimization reported as not converged, and
-                                                                     # its value off by `value` eV
+   "unconverged": {"fraction": 0.3, "salt": "u", "value": 1.5}}      # optimization not converged, and its value
+                                                                     # off by `value` eV
 
 With both "smarts" and "fraction", a molecule must match the pattern and fall in the fraction; with "smarts" only,
 every matching molecule is selected. The evaluation runner may rewrite the file during a run to change the faults
@@ -22,9 +21,9 @@ the agent is the one started from `seed`; `calls` lists which calls of that node
 call when absent. The instruction is part of the prompt Flowcept records, which the analysis agent never reads: it
 reads only the agents' answers.
 
-Every computation and every injected fault is appended to PGMEM_FAULTS_LOG (JSONL) as ground truth; nothing else
-about it is written into the provenance or the memory (the failure message is the ordinary xTB one), so neither the
-agents nor the analysis agent can see what was injected.
+Every computation and every injected fault is appended to PGMEM_FAULTS_LOG (JSONL) as ground truth. Of the
+injection, only what a real computation would record reaches the provenance: the ordinary xTB failure message, and
+the converged flag of an unconverged result.
 """
 from __future__ import annotations
 
@@ -90,14 +89,9 @@ def before(smiles: str) -> None:
 
 
 def after(smiles: str, value: float, info: dict) -> float:
-    """Called after the computation: may shift the value (wrong result), or report the optimization as not
-    converged in `info` with a shifted value (unreliable result)."""
-    f = _load()
-    rule = f.get("offset")
-    if selected(rule, smiles):
-        _log("offset", smiles, delta=float(rule.get("value", -3.0)))
-        return value + float(rule.get("value", -3.0))
-    rule = f.get("unconverged")
+    """Called after the computation: may report the optimization as not converged in `info`, with a shifted value
+    (an unreliable result)."""
+    rule = _load().get("unconverged")
     if selected(rule, smiles):
         info["converged"] = False
         _log("unconverged", smiles, delta=float(rule.get("value", 0.0)))

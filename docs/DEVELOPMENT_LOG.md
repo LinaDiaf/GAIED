@@ -154,3 +154,24 @@ for a promotion) the 5 % level needs a much larger t (4.30 for one group of 3, a
 accepted differences with a 12-30 % chance of being noise. Each t test is now decided at the two-sided 5 % critical
 value of Student's t for its degrees of freedom (n - 1, or Welch-Satterthwaite rounded down); the reason of a verdict
 gives t, the degrees of freedom and the value needed. Repeated checking as results arrive is stated as a limitation.
+
+## First main series (pgmem-v4, 30 runs, Qwen3.6 35B) and design pgmem-v4.1
+
+All 30 runs ended normally in 1 h 15 (2 to 4 minutes each); provenance coverage and fact traceability were 100 %.
+In `motif_failures`, the share of proposals carrying the failing motif fell from 0.27 to 0.06 between the two halves
+of phase 1 in `full` (0.22 to 0.17 in `off`, 0.32 to 0.29 in `basic`); recurring-failure guidance was delivered 12
+times, applied 11, effective 8. With 5 repetitions no difference between conditions reached the 5 % level. Three
+problems:
+
+- `corrupted_results` flagged 2 of 20 values shifted by -3 eV: a plausible wrong value lies within the spread of the
+  results (9.4 to 20.2 eV) and nothing else reveals it. Replaced in the main experiment by `unconverged_results`,
+  where the provenance records that the optimization did not converge (values 1.5 eV too high), with a measure
+  available in every condition: plan, critique and update answers naming such a result (from the provenance).
+- The goal check reported 9 drifts in 10 `full` runs, almost all from agents reporting failures or doubting the
+  results; the prompt now says that these are not drifts.
+- 5 procedures in 10 `full` runs: 3 correct (CF3, nitro), 2 drafted from invalid-SMILES failures of several kinds,
+  whose causes the model invented. The early warning at 2 failures often makes the agents avoid a motif before its
+  third failure, so fewer boundaries reach S4.
+
+Main series: 10 repetitions, `motif_failures` with 8 iterations (switch after 8 iterations of the two agents),
+`unconverged_results` with 5. The coverage experiment keeps `goal_drift` and `false_claims`.
