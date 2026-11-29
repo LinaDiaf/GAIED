@@ -4,9 +4,12 @@ answers; each space has a single writer, its own node types, its own life cycle 
 
   S1 observations   What happened?                   written by code only (the tool wrapper, from the computation)
      obs            one computation: entity, outcome (a value or a failure class), conditions, Flowcept task
-  S2 experiences    What did the agents do and say?  written by each scientific agent, for itself
-     att            one iteration: what the agent proposed and when, the values it reused
-     clm            one statement of an agent, with the epistemic status it declares (a candidate, never a fact)
+  S2 episodes       What did each agent experience?  written by each scientific agent, for itself
+     att            an episode, one iteration of an agent: what it knew when it decided (INFORMED_BY the guidance,
+                    facts and procedures it had received), what it decided and what that gave (RAN the observations
+                    it computed or reused), when; its reasoning is in Flowcept (a reference to its LLM call)
+     clm            a lesson the agent drew from an episode (STATED_IN it): a statement with the epistemic status
+                    it declares (a candidate, never a fact)
   S3 judgments      What does the analysis agent conclude about it?   written by the analysis agent
      jdg            kind diagnosis | verdict | assessment | explanation | retraction (append-only)
   S4 consolidated   What does the team know and know how to do?       written by the analysis agent, by promotion
@@ -111,15 +114,13 @@ def observation(entity: str, spelling: str, value: float | None, failure_class: 
 
 
 # ============================================================================== S2 experiences
-def attempt(agent: str, iteration: int, proposed: list[str], proposed_at: float | None, reused: list[str],
-            prov: list[dict] | None = None, campaign_id: str | None = None) -> Node:
-    """One iteration of an agent: what it proposed and when, and the values it reused. Its outcome is read from the
-    observations it RAN (no copy of S1); its plan and conclusions are in Flowcept, in the records of its LLM calls,
-    where the analysis agent reads them (no copy of the provenance)."""
-    return Node("att", f"{agent}, iteration {iteration}: {len(proposed)} proposed, {len(reused)} reused",
-                agent, key=agent,
-                data={"iteration": iteration, "proposed": proposed, "proposed_at": proposed_at, "reused": reused},
-                prov=prov or [], campaign_id=campaign_id)
+def episode(agent: str, iteration: int, decided_at: float | None, prov: list[dict] | None = None,
+            campaign_id: str | None = None) -> Node:
+    """One iteration of an agent, as an episode (context -> decision -> outcome -> lesson). Everything but its time is
+    a relation: INFORMED_BY what it had received, RAN the observations of its decision (their outcome, in S1), the
+    lessons STATED_IN it; its plan and conclusions stay in Flowcept (`prov`: the reference to its conclude call)."""
+    return Node("att", f"{agent}, iteration {iteration}", agent, key=agent,
+                data={"iteration": iteration, "decided_at": decided_at}, prov=prov or [], campaign_id=campaign_id)
 
 
 def claim(statement: str, epistemic_status: str, agent: str, iteration: int, scope: str = "",
@@ -165,7 +166,7 @@ def procedure(key: str, text: str, trigger: str, actions: str, expected_outcome:
 # ============================================================================== S5 guidance
 def guidance(message: str, problem_type: str, epistemic_status: str, target: str, check: dict,
              campaign_id: str | None = None) -> Node:
-    """A message to one agent ("*": every agent). `check` is what the next attempt of the agent is judged on."""
+    """A message to one agent ("*": every agent). `check` is what the agent's next episode is judged on."""
     if problem_type not in PROBLEM_TYPES:
         raise ValueError(f"problem type must be one of {PROBLEM_TYPES}")
     return Node("gd", message, ANALYST, key=target,

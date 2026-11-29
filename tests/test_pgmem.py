@@ -161,7 +161,7 @@ def test_the_analysis_agent_subscribes_to_s1_and_s2_only():
 
 
 # ============================================================================== agents: S1 and S2
-def test_agent_writes_observations_attempts_and_claims_with_their_relations():
+def test_agent_writes_observations_episodes_and_lessons_with_their_relations():
     cfg, s, _ = setup()
     a1 = client(s, cfg, "CCO#a1")
     a1.record_proposals(["CC#N", "C1CC"])
@@ -171,12 +171,37 @@ def test_agent_writes_observations_attempts_and_claims_with_their_relations():
                    "supporting": ["CC#N"]}])
     att = s.by_key("S2", "CCO#a1")[0]
     assert {e["target"] for e in s.graph.outgoing(att.id, ["RAN"])} == {oid, fid}
-    assert "best_after" not in att.data and "improved" not in att.data        # no copy of S1
-    assert retrieval.attempt_outcome(s, att) == {"computed": 2, "failed": 1, "values": [11.2]}
+    assert set(att.data) == {"iteration", "decided_at"}                        # no copy of S1 or of Flowcept
+    out = retrieval.episode_outcome(s, att)
+    assert (out["computed"], out["failed"], out["values"], out["improved"]) == (2, 1, [11.2], True)
     c = s.by_key("S2", "CCO#a1|0")[0]
+    assert [e["target"] for e in s.graph.outgoing(c.id, ["STATED_IN"])] == [att.id]
     assert [e["origin"] for e in s.graph.outgoing(c.id, ["SUPPORTED_BY"])] == ["llm"]
     assert features_of(s, c.id) == ["nitrile"] and "feat:nitrile" in {
         e["target"] for e in s.graph.outgoing("ent:CC#N", ["HAS_FEATURE"])}
+
+
+def test_an_episode_links_what_the_agent_knew_decided_got_and_learned():
+    cfg, s, an, _ = cf3_memory(3)
+    a2, a3 = client(s, cfg, "CC(F)(F)F#a2"), client(s, cfg, "CCO#a3")
+    a2.context("update", "x")                              # receives guidance and the procedure for CF3
+    received = {g.id for g in s.all("S5")}
+    a2.record_proposals(["CCCCO", "CCO"])                  # one new, one already computed by the team
+    value(a2, "CCCCO", 9.9)
+    a2.lookup("CCO", OK)
+    conclude(a2, [{"statement": "The ionization energy of CCCCO is above 9", "epistemic_status": "observation",
+                   "supporting": ["CCCCO"]}])
+    ep = s.by_key("S2", "CC(F)(F)F#a2")[0]
+    informed = {e["target"] for e in s.graph.outgoing(ep.id, ["INFORMED_BY"])}
+    assert received & informed and any(i.startswith("proc:") for i in informed)
+    ran = s.graph.outgoing(ep.id, ["RAN"])
+    assert sorted(bool(e["props"].get("reused")) for e in ran) == [False, True]
+    text = retrieval.describe(s, ep)
+    assert "after receiving" in text and "reused CCO" in text and "lessons:" in text
+    drain(an)
+    other = retrieval.related_episodes(s, retrieval.build_query("try CCCCCO", ["CCCCO"]), "CCO#a3", 5)
+    assert [e.id for e in other] == [ep.id]
+    assert "Related episodes of the team (S2)" in a3.context("critique", "CCCCO")
 
 
 def test_agents_reuse_team_results_and_see_team_failures():
@@ -270,7 +295,7 @@ def test_routing_gives_each_node_the_spaces_it_needs():
     conclude(a2, proposals=["CCCO"])
     plan, crit, upd = a2.context("plan", "x"), a2.context("critique", "x"), a2.context("update", "x")
     assert "(S4)" in plan and "(S1)" in plan and "Guidance" not in plan and "Your recent" not in plan
-    assert "Your recent attempts" in crit and "(S4)" not in crit and "Guidance" not in crit
+    assert "Your recent episodes" in crit and "(S4)" not in crit and "Guidance" not in crit
     assert "Guidance from the analysis agent (S5)" in upd and "Procedures that apply now (S4)" in upd
     assert "Best results" in upd
     assert "Guidance" not in a2.context("update", "x")                   # delivered once (cursor)

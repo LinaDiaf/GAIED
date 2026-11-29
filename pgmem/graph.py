@@ -15,18 +15,20 @@ deterministic evidence counts in a verdict.
 Relations (source -> target), by family:
   association    ABOUT           obs, clm, jdg, fact, proc -> entity or feature it is about
                  HAS_FEATURE     entity -> feature (from the domain)
-                 RAN             att -> obs computed in that iteration
+  episode        RAN             att -> the observations of its decision (computed, or reused: property reused)
+                 INFORMED_BY     att -> the guidance, facts and procedures the agent had received when it decided
+                 STATED_IN       clm -> the episode it was drawn from
   evidence       SUPPORTED_BY    clm (cited by its author, llm) | jdg verdict, fact (checked) -> obs
                  CONTRADICTED_BY jdg verdict (checked) -> obs
                  EXPLAINS        jdg -> the failed observations it proposes to explain
-  judgment       JUDGES          jdg -> the node it is about (claim, observation, attempt, fact, procedure, guidance)
-                 BASED_ON        jdg -> what it rests on (observations, attempts, claims, other judgments)
+  judgment       JUDGES          jdg -> the node it is about (claim, observation, episode, fact, procedure, guidance)
+                 BASED_ON        jdg -> what it rests on (observations, episodes, claims, other judgments)
   consolidation  PROMOTED_FROM   fact -> the claim, verdict, diagnosis and observations it was promoted from
                  DERIVED_FROM    proc -> the failure boundary it was derived from
   prescription   APPLIES         gd -> the judgment, fact or procedure it applies
 
 Each relation is read by at least one mechanism: retrieval and the feature groups of verdicts (ABOUT, HAS_FEATURE),
-the outcome of an iteration (RAN), the impact analysis and the traceability of facts (SUPPORTED_BY, BASED_ON,
+the episodes shown to the agents and their assessment (RAN, INFORMED_BY, STATED_IN), the impact analysis and the traceability of facts (SUPPORTED_BY, BASED_ON,
 PROMOTED_FROM), what the agents are shown (EXPLAINS, JUDGES), withdrawals and assessments (JUDGES, DERIVED_FROM,
 APPLIES), the evaluation of corrupted results (CONTRADICTED_BY). What rests on a node is reached by following IMPACT
 edges backwards (dependents()); association edges give context and are never propagated.
@@ -57,6 +59,8 @@ RELATIONS: dict[str, tuple[tuple, tuple]] = {
     "ABOUT": (("obs", "clm", "jdg", "fact", "proc"), ENTITY_TYPES),
     "HAS_FEATURE": (("ent",), ("feat",)),
     "RAN": (("att",), ("obs",)),
+    "INFORMED_BY": (("att",), ("gd", "fact", "proc")),
+    "STATED_IN": (("clm",), ("att",)),
     "SUPPORTED_BY": (("clm", "jdg", "fact"), ("obs",)),
     "CONTRADICTED_BY": (("jdg",), ("obs",)),
     "EXPLAINS": (("jdg",), ("obs",)),

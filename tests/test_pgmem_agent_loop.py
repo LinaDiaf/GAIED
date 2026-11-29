@@ -94,8 +94,8 @@ def main() -> int:
         "conditions with convergence stored with the values": all(
             "converged" in o.data["conditions"] for o in obs if o.kind == "value"),
         "invalid SMILES recorded as failed observations": any(o.kind == "failed" and o.key == "C1CC" for o in obs),
-        "an attempt (S2) per iteration": len(atts) == 6,
-        "observations are ABOUT their entity and RAN by an attempt": all(
+        "an episode (S2) per iteration": len(atts) == 6,
+        "observations are ABOUT their entity and RAN by an episode": all(
             store.graph.outgoing(o.id, ["ABOUT"]) for o in obs if o.kind == "value") and all(
             store.graph.incoming(o.id, ["RAN"]) for o in obs),
         "statements (S2) with the evidence their author cites": any(

@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> None:
     obs = s.all("S1")
     for o in ranked([o for o in obs if o.kind == "value"])[:a.limit] + [o for o in obs if o.kind == "failed"][:a.limit]:
         print(f"  {describe(s, o)}  tasks={len(o.prov)}  by {o.data.get('agent')}")
-    titles = {"S2": "S2 experiences (attempts and statements)", "S3": "S3 judgments of the analysis agent",
+    titles = {"S2": "S2 episodes and lessons of the agents", "S3": "S3 judgments of the analysis agent",
               "S4": "S4 consolidated knowledge and procedures", "S5": "S5 guidance"}
     for sp, title in titles.items():
         print(f"\n{title}")

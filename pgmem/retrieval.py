@@ -14,7 +14,9 @@ tune. No channel depends on the domain: what the graph knows of it (entities, fe
 
 Retrieval is followed by completion: each node is shown with what the other spaces say about it (describe()): an
 observation with the analysis agent's flag, a failure with its proposed explanation, a claim with its latest
-verdict, a fact with its support and whether it was retracted, a procedure with its record.
+verdict, an episode as context -> decision -> outcome -> lessons, a fact with its support and whether it was
+retracted, a procedure with its record. Episodes of the team are found through the graph (related_episodes): the
+episodes that RAN an observation of the task's entities or of entities with their features.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from dataclasses import dataclass, field
 
 from .domain import DOMAIN
 from .embeddings import Embedder, cosine
+from .goal import score
 from .schema import Node, entity_node, feature_node
 from .store import MemoryStore
 
@@ -195,11 +198,64 @@ def flag_of(store: MemoryStore, obs: Node) -> str | None:
     return (j.data.get("reason") or j.text) if j is not None else None
 
 
-def attempt_outcome(store: MemoryStore, att: Node) -> dict:
-    """What an iteration gave, read from the observations it RAN (S1), never stored in S2."""
-    obs = store.get_many(e["target"] for e in store.graph.outgoing(att.id, ["RAN"]))
-    vals = [o.data["value"] for o in obs if o.kind == "value" and flag_of(store, o) is None]
-    return {"computed": len(obs), "failed": sum(1 for o in obs if o.kind == "failed"), "values": vals}
+def episode_outcome(store: MemoryStore, ep: Node) -> dict:
+    """What an episode gave, read from the observations it RAN (S1), never stored in S2: what was computed or
+    reused, what failed, the reliable values of its own computations, and whether its best value improved on the
+    agent's best before it."""
+    edges = store.graph.outgoing(ep.id, ["RAN"])
+    reused = {e["target"] for e in edges if e["props"].get("reused")}
+    obs = store.get_many(e["target"] for e in edges)
+    vals = [o.data["value"] for o in obs if o.kind == "value" and o.id not in reused and flag_of(store, o) is None]
+    before = [o.data["value"] for p in store.by_key("S2", ep.author) if p.type == "att" and p.created_at < ep.created_at
+              for o in store.get_many(e["target"] for e in store.graph.outgoing(p.id, ["RAN"]))
+              if o.kind == "value" and flag_of(store, o) is None]
+    best, prior = (max(vals, key=score) if vals else None), (max(before, key=score) if before else None)
+    return {"computed": len(obs) - len(reused), "reused": len(reused),
+            "failed": sum(1 for o in obs if o.kind == "failed"), "values": vals, "best": best,
+            "improved": None if best is None else (prior is None or score(best) > score(prior)),
+            "keys": [o.key for o in obs], "observations": obs, "reused_ids": reused}
+
+
+def related_episodes(store: MemoryStore, q: Query, exclude_agent: str, limit: int) -> list[Node]:
+    """Episodes of the other agents about the task's entities: those that RAN an observation of one of them
+    (distance 1), of an entity with one of their features (2). Most recent first within a distance."""
+    g, dist = store.graph, {}
+
+    def through(entity_node_id: str, d: int) -> None:
+        for e in g.incoming(entity_node_id, ["ABOUT"]):
+            if not e["source"].startswith("obs:"):
+                continue
+            for r in g.incoming(e["source"], ["RAN"]):
+                dist.setdefault(r["source"], d)
+    for x in q.entities:
+        through(entity_node(x), 1)
+    for f in q.features:
+        for e in g.incoming(feature_node(f), ["HAS_FEATURE"])[:50]:
+            through(e["source"], 2)
+    eps = [n for n in store.get_many(dist) if n.author != exclude_agent]
+    return sorted(eps, key=lambda n: (dist[n.id], -n.created_at))[:limit]
+
+
+def _episode(store: MemoryStore, ep: Node) -> str:
+    """An episode as context -> decision -> outcome -> lessons."""
+    from .verification import latest_verdict
+    out = episode_outcome(store, ep)
+    told = [store.get(e["target"]) for e in store.graph.outgoing(ep.id, ["INFORMED_BY"])]
+    told = [t.text[:90] for t in told if t is not None]
+    ran = [("reused " if o.id in out["reused_ids"] else "") + (f"{o.key} ({o.data['value']:.4g})" if o.kind == "value"
+                                                               else f"{o.key} (failed)") for o in out["observations"]]
+    lessons = []
+    for e in store.graph.incoming(ep.id, ["STATED_IN"]):
+        c = store.get(e["source"])
+        if c is not None:
+            v = latest_verdict(store, c.id)
+            lessons.append(f"\"{c.text[:120]}\" ({v.data['verdict'] if v else 'not checked yet'})")
+    result = ("no reliable value" if out["best"] is None else
+              f"best {out['best']:.4g} {DOMAIN.unit}".rstrip() + (", improved its best" if out["improved"]
+                                                                   else ", did not improve its best"))
+    return (f"{ep.text}: " + (f"after receiving {'; '.join(told)}, " if told else "")
+            + f"proposed {', '.join(ran) or 'nothing'} -> {result}"
+            + (f"; lessons: {'; '.join(lessons)}" if lessons else ""))
 
 
 def describe(store: MemoryStore, n: Node) -> str:
@@ -214,10 +270,7 @@ def describe(store: MemoryStore, n: Node) -> str:
         why = flag_of(store, n)
         return n.text + (f" (WARNING, unreliable: {why})" if why else "")
     if n.type == "att":
-        out = attempt_outcome(store, n)
-        best = max(out["values"], default=None, key=lambda v: v)
-        return (f"{n.text}, {out['computed']} computed, {out['failed']} failed"
-                + (f", best {best:.4g} {DOMAIN.unit}".rstrip() if best is not None else ""))
+        return _episode(store, n)
     if n.type == "clm":
         v = latest_verdict(store, n.id)
         verdict = f"verdict: {v.data['verdict']} ({v.data['reason']})" if v else "not checked yet"

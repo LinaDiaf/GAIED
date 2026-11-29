@@ -5,7 +5,7 @@ knowledge of a particular science.
 
 A domain is a module with a DOMAIN object (a subclass of Domain), chosen by PGMEM_DOMAIN (a module path, e.g.
 "domains.chemistry" for the GAIED case study). Without PGMEM_DOMAIN the base Domain is used: entities are opaque
-identifiers and have no features, which is enough for results, failures, coordination, attempts and statements;
+identifiers and have no features, which is enough for results, failures, coordination, episodes and statements;
 only the feature nodes of the graph and the feature-based rules then stay empty.
 
 What a domain provides:

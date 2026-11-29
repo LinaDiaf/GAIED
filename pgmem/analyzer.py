@@ -1,6 +1,6 @@
 """
 Independent analysis agent: an online consumer of two sources, the memory (the topics of S1 observations and S2
-experiences) and Flowcept's provenance stream (the records of the agents' LLM calls). It writes the three spaces it
+episodes) and Flowcept's provenance stream (the records of the agents' LLM calls). It writes the three spaces it
 owns and only those: judgments (S3), consolidated knowledge (S4) and guidance (S5); it never reads what it writes.
 
     python -m pgmem.analyzer        online, until stopped
@@ -20,7 +20,7 @@ Four functions, in this order of priority:
                 citing an unreliable result (S2); an unreliable result used in an agent's LLM answer (provenance)
   judge         verdicts on statements (the LLM gives the form, code decides: pgmem/verification.py), re-checked
                 only for the statements a new result can change; assessments of the guidance and procedures an agent
-                received, on its next attempt; goal drift (the LLM reads the agent's plan and conclusions from the
+                received, on its next episode; goal drift (the LLM reads the agent's plan and conclusions from the
                 provenance against the goal; kept only with a verbatim quote)
   consolidate   promotion to S4 of the generalizations that passed a code-verified rule with k = PGMEM_PROMOTION_K
                 independent results: a failure boundary (k entities with the feature failed with the class, more
@@ -30,7 +30,7 @@ Four functions, in this order of priority:
 
 The LLM is used only to interpret (claim forms, explanations of failures, procedure drafts, the goal check). Its
 work goes to a queue of its own, deduplicated by key and served only when no event waits, so that the deterministic
-findings are never delayed and its cost grows with the number of distinct patterns, statements and attempts, not
+findings are never delayed and its cost grows with the number of distinct patterns, statements and episodes, not
 with the number of events. Events are acknowledged once processed (Redis consumer groups, idempotent handlers); a
 failed one stays pending and is retried.
 """
@@ -52,7 +52,7 @@ from .domain import DOMAIN
 from .goal import quoted_in, score
 from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, AnalysisLLM
 from .provenance import as_dict, as_float, make_source
-from .retrieval import active, attempt_outcome, flag_of, record as track_record, retracted
+from .retrieval import active, episode_outcome, flag_of, record as track_record, retracted
 from .schema import ANALYST, Node, entity_node, fact, guidance, judgment, procedure
 from .store import MemoryStore, normalize
 
@@ -175,7 +175,7 @@ class Analyzer:
             return
         if n.type == "att":
             self._assess(n)
-            self._on_attempt(n)
+            self._on_episode(n)
         elif n.type == "clm":
             self._on_claim(n)
 
@@ -490,14 +490,14 @@ class Analyzer:
         for name in feats:
             self.s.link(f.id, self.s.feature(name), "ABOUT", ME)
 
-    # ================================================================== monitor and judge: attempts
-    def _on_attempt(self, a: Node) -> None:
+    # ================================================================== monitor and judge: episodes
+    def _on_episode(self, a: Node) -> None:
         away = self._moving_away(a)
-        self._defer("goal_check", a.id, attempt=a.id, moving_away=away)
+        self._defer("goal_check", a.id, episode=a.id, moving_away=away)
 
     def _score(self, a: Node) -> float | None:
         """How close an iteration's own reliable results are to the goal: the mean of their scores."""
-        vals = attempt_outcome(self.s, a)["values"]
+        vals = episode_outcome(self.s, a)["values"]
         return sum(score(v) for v in vals) / len(vals) if vals else None
 
     def _moving_away(self, a: Node) -> str | None:
@@ -516,13 +516,12 @@ class Analyzer:
         return jid
 
     def _assess(self, a: Node) -> None:
-        """Was what this agent received before proposing (guidance, procedures shown) applied in its proposals, and
-        effective in their outcome? Judged once per item and agent, on the first attempt after the delivery."""
-        t, keys = a.data.get("proposed_at"), set(a.data.get("proposed") or [])
-        if t is None or not keys:
-            return
-        outcome = [o for o in self.s.get_many(e["target"] for e in self.g.outgoing(a.id, ["RAN"]))]
-        for item_id in self.s.delivered_before(a.author, t):
+        """Was what informed this episode (the guidance, facts and procedures the agent had received) applied in its
+        decision, and effective in its outcome? Judged once per item and agent, on the first episode it informed."""
+        out = episode_outcome(self.s, a)
+        keys = set(out["keys"])
+        outcome = [o for o in out["observations"] if o.id not in out["reused_ids"]]     # its own computations
+        for item_id in [e["target"] for e in self.g.outgoing(a.id, ["INFORMED_BY"])]:
             if not self.s.r.sadd(self._k("assessed"), f"{item_id}|{a.author}"):
                 continue
             item = self.s.get(item_id)
@@ -548,17 +547,17 @@ class Analyzer:
 
     def _outcome(self, check: dict, a: Node, keys: set, outcome: list[Node]) -> tuple:
         if check.get("valid_entities"):
-            return all(DOMAIN.valid(k) for k in keys), None
+            return (all(DOMAIN.valid(k) for k in keys), None) if keys else (None, None)
         if check.get("reassess_obs") or check.get("revise_claim"):
-            mine = self.s.by_key("S2", f"{a.author}|{a.data.get('iteration')}")
+            mine = self.s.get_many(e["source"] for e in self.g.incoming(a.id, ["STATED_IN"]))
             bad = set(check.get("reassess_obs") or [])
             old = self.s.get(check["revise_claim"]) if check.get("revise_claim") else None
             repeats = any(normalize(c.text) == normalize(old.text) for c in mine) if old else False
             cites = any(e["target"] in bad for c in mine for e in self.g.outgoing(c.id, ["SUPPORTED_BY"]))
             return not (repeats or cites), None
         feat, fclass, avoid = check.get("feature"), check.get("failure_class"), set(check.get("avoid_keys") or [])
-        if not (feat or avoid or fclass):
-            return None, None
+        if not (feat or avoid or fclass) or not keys:
+            return None, None                    # nothing to avoid, or no decision to judge
         carries = feat is not None and any(feat in DOMAIN.features(k) for k in keys)
         applied = not (avoid & keys) and not carries
         refailed = [o for o in outcome if o.kind == "failed" and o.data["failure_class"] == fclass]
@@ -617,9 +616,9 @@ class Analyzer:
         """The plan and conclusions of the agent's iteration, as its LLM calls recorded them in Flowcept: the last plan
         before the iteration's proposals and the conclusions written after them. None while not received."""
         h = self.s.r.hgetall(self._k("intent", a.author))
-        t0, t1 = a.data.get("proposed_at") or 0.0, a.created_at
+        t0, t1 = a.data.get("decided_at") or 0.0, a.created_at
         concl_t = float(h.get("conclusion_t") or 0)
-        if not h.get("conclusion") or not (t0 <= concl_t <= t1 + 5):   # the conclude call precedes the attempt
+        if not h.get("conclusion") or not (t0 <= concl_t <= t1 + 5):   # the conclude call precedes the episode
             return None
         text = f"{h.get('plan', '')}\n{h['conclusion']}"
         prov = [{"task_id": h[k], "subtype": "llm_call"} for k in ("plan_task", "conclusion_task") if h.get(k)]
@@ -630,7 +629,7 @@ class Analyzer:
         reports is kept only when the sentence it quotes is in the agent's own text: then a judgment (hypothesis),
         referring to the LLM calls it was read from, and the goal recalled to the agent. The same reading assesses
         the goal reminders the agent received before this iteration."""
-        a = self.s.get(p["attempt"])
+        a = self.s.get(p["episode"])
         if a is None:
             return
         got = self._intent(a)
@@ -664,10 +663,7 @@ class Analyzer:
                         a.author, {"goal_drift": a.id})
 
     def _assess_goal_reminders(self, a: Node, drift: bool) -> None:
-        t = a.data.get("proposed_at")
-        if t is None:
-            return
-        for gid in self.s.delivered_before(a.author, t):
+        for gid in [e["target"] for e in self.g.outgoing(a.id, ["INFORMED_BY"])]:
             g = self.s.get(gid)
             if g is None or g.type != "gd" or not g.data["check"].get("goal_drift") or not self.s.r.sadd(
                     self._k("assessed"), f"{gid}|{a.author}"):

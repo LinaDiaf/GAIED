@@ -6,8 +6,7 @@ its own topic, and one graph of typed relations across them (pgmem/graph.py). Na
   {S}:key:{key}       ids of space S with that exact key     {S}:topic  the space's topic (Redis Stream)
   graph:...           edges and entity nodes (pgmem/graph.py)
   S5:inbox:{agent}    guidance for an agent ("*": every agent), by creation time; S5:cursor:{agent}: last read
-  delivered:{id}      when each agent received a guidance node or was shown a procedure (agent -> time);
-                      delivered_to:{agent}: the same, by agent (what the agent's next attempt is assessed on)
+  delivered:{id}      when each agent received a guidance node or was shown a fact or a procedure (agent -> time)
   lock:{entity}       the per-entity lock of a computation
   goal                the campaign goal (pgmem/goal.py)
   ops                 operational events (retrievals, waits, deliveries): for the evaluation, read by no rule
@@ -111,15 +110,20 @@ class MemoryStore:
             pipe.sadd(self._k(n.space, "key", n.key), n.id)
         pipe.execute()
 
-    def add(self, n: Node, event: dict | None = None) -> str:
-        """Write a node in its space and publish it on the space's topic. Only the space's writer may write it; in
-        S2 an agent writes only its own nodes (their author)."""
+    def add(self, n: Node, event: dict | None = None, publish: bool = True) -> str:
+        """Write a node in its space and publish it on the space's topic (publish=False: the writer publishes it
+        once its relations are written). Only the space's writer may write it; in S2 an agent writes only its own
+        nodes (their author)."""
         allowed = WRITERS.get(n.space)
         if allowed is not None and n.author not in allowed:
             raise PermissionError(f"{n.author} cannot write {n.space}")
         self._save(n)
-        self.publish(n.space, f"{n.type}:{n.kind}" if n.kind else n.type, {"node": n.id, **(event or {})})
+        if publish:
+            self.announce(n, event)
         return n.id
+
+    def announce(self, n: Node, event: dict | None = None) -> None:
+        self.publish(n.space, f"{n.type}:{n.kind}" if n.kind else n.type, {"node": n.id, **(event or {})})
 
     def add_observation(self, n: Node) -> tuple[str, bool]:
         """S1: a repeated computation of the same entity, under the same conditions, with the same outcome, is
@@ -197,22 +201,18 @@ class MemoryStore:
         return sorted(self.get_many(dict.fromkeys(ids)), key=lambda g: g.created_at)
 
     def mark_delivered(self, items: list[Node], agent: str, node: str) -> None:
-        """Record that an agent received guidance or was shown procedures (for their assessment)."""
+        """Record that an agent received guidance or was shown facts or procedures (its next episode is INFORMED_BY
+        them, and assessed on them)."""
         t = now()
         pipe = self.r.pipeline()
         for n in items:
             pipe.hsetnx(self._k("delivered", n.id), agent, t)
-            pipe.zadd(self._k("delivered_to", agent), {n.id: t}, nx=True)
         gs = [n for n in items if n.type == "gd"]
         if gs:
             pipe.set(self._k("S5", "cursor", agent), max(g.created_at for g in gs))
         pipe.execute()
         if items:
             self.emit("delivered", {"agent": agent, "node": node, "items": [n.id for n in items]})
-
-    def delivered_before(self, agent: str, t: float) -> list[str]:
-        """Ids of the guidance and procedures an agent received before time t (its assessment index)."""
-        return self.r.zrangebyscore(self._k("delivered_to", agent), "-inf", t)
 
     def deliveries(self, item_id: str) -> dict[str, float]:
         return {a: float(t) for a, t in self.r.hgetall(self._k("delivered", item_id)).items()}

@@ -114,3 +114,12 @@ What changed:
   `redundant_computations` scenarios and truncation faults; the warm start; the post-execution report, the JSONL
   provenance source and `pgmem.collect`; the goal command line; unused functions.
 - The evaluation answers one question with two scenarios and three conditions (30 runs in `main`).
+
+## Episodes (S2 as the episodic memory)
+
+An attempt held a list of proposals that the observations it ran already gave. It becomes an episode, defined by its
+relations (context -> decision -> outcome -> lesson, as Reflexion, ExpeL and CoELA keep an experience): INFORMED_BY
+the guidance, facts and procedures the agent had received when it decided, RAN the observations it computed or
+reused (including those its own cache returned), its lessons STATED_IN it; its outcome (and whether it improved the
+agent's best) is read from S1, its reasoning stays in Flowcept. Assessments use INFORMED_BY instead of a delivery
+index. The critique node also shows the related episodes of the team, found through the graph.

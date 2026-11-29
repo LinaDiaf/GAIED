@@ -10,7 +10,7 @@ implementation of the domain interface (`domains/chemistry.py`).
 
 ```
    xTB tool (code) ──► S1 observations ──┐ topic S1                 Flowcept stream (tasks, LLM calls)
-   agents ─────────► S2 experiences ─────┤ topic S2                          │
+   agents ─────────► S2 episodes ────────┤ topic S2                          │
                                          ▼                                   ▼
                      ┌──────────────── analysis agent (subscribes to S1, S2, Flowcept only) ───────────────┐
                      │ monitor (O(1) rules) · judge (verdicts, assessments, goal) · consolidate · prescribe │
@@ -40,7 +40,7 @@ implementation of the domain interface (`domains/chemistry.py`).
 | Space | Question | Writer | Nodes | Life cycle | Read by |
 |---|---|---|---|---|---|
 | S1 observations | What happened? | code (the tool wrapper) | `obs`: entity, outcome (a value or a failure class), conditions, agent, iteration, Flowcept task | immutable; a repeated identical computation is merged (its task appended) | the tool (reuse, lock), `tool_calling`, `plan`, `update`, the analysis agent |
-| S2 experiences | What did the agents do and say? | each agent, for itself | `att`: proposals and their time, reused values, a reference to the iteration's `conclude` LLM call; `clm`: a statement with its declared epistemic status, scope, uncertainty, the results it cites in support | immutable; claims are candidates | `critique`, the analysis agent |
+| S2 episodes | What did each agent experience? | each agent, for itself | `att`: an episode, one iteration as context → decision → outcome → lessons: `INFORMED_BY` what the agent had received, `RAN` the observations it computed or reused, its time, a reference to its `conclude` LLM call; `clm`: a lesson `STATED_IN` the episode, with its declared epistemic status, scope, uncertainty, the results it cites in support | immutable; lessons are candidates | `critique`, the analysis agent |
 | S3 judgments | What does the analysis agent conclude? | analysis agent | `jdg` of kind diagnosis, verdict, assessment, explanation, retraction | append-only: a new verdict on a claim records the previous one | `critique` (verdicts on statements), completion of every node |
 | S4 consolidated | What does the team know and know how to do? | analysis agent, by promotion only | `fact` (feature effect, failure boundary), `proc` (procedure for a failure class and feature) | promoted, then possibly withdrawn by a retraction (S3) | `plan`, `update` |
 | S5 guidance | What should an agent do now? | analysis agent | `gd`: message, target agent or all, problem type, machine-checkable expectation | delivered once per agent (inbox cursor), then assessed (S3) | `update` |
@@ -50,23 +50,34 @@ contamination the review pointed out); merging S3 and S4 would put every judgmen
 what the team relies on; S5 is a channel, not knowledge, and its outcome is a judgment (S3). Why not more: every space
 has a distinct writer or a distinct life cycle, and every rule or read uses exactly the spaces it needs.
 
+In the terms of CoALA (working, episodic, semantic and procedural memory), S2 is the **episodic** memory, the
+facts of S4 the **semantic** memory and its procedures the **procedural** memory; the agents' prompts are their
+working memory. An episode follows what Reflexion, ExpeL and CoELA keep of an experience (the situation, the action,
+its outcome, the lesson drawn) without copying what is elsewhere: the outcome is read from S1 through `RAN`, the
+reasoning stays in Flowcept (a reference), and the lesson is a structured statement that code can check, rather than
+free reflective text. Episodes of one agent are shown to the others (`critique`), as ExpeL recalls past experiences
+when deciding; the passage from episodic to semantic memory (promotion to S4) keeps the edges to the episodes and
+observations it came from, so no knowledge loses its source.
+
 Two reliability axes stay independent: the **epistemic status** an author declares (`observation`, `hypothesis`,
 `explanation`, in S2 and in the analysis agent's own nodes) and the **verdict** computed by code (`supported`,
 `contradicted`, `inconclusive`, a judgment in S3). A claim never changes; what the results say about it does.
 
 ## 3. The graph and its invariants
 
-Eleven typed relations, in five families (`pgmem/graph.py`), each read by at least one mechanism:
+Thirteen typed relations, in six families (`pgmem/graph.py`), each read by at least one mechanism:
 
 | Family | Relation | Source → target |
 |---|---|---|
 | association | `ABOUT` | obs, clm, jdg, fact, proc → entity or feature |
 | | `HAS_FEATURE` | entity → feature (from the domain) |
-| | `RAN` | attempt → the observations of its iteration |
+| episode | `RAN` | episode → the observations of its decision (computed, or reused: edge property) |
+| | `INFORMED_BY` | episode → the guidance, facts and procedures the agent had received when it decided |
+| | `STATED_IN` | lesson (claim) → the episode it was drawn from |
 | evidence | `SUPPORTED_BY` | claim (cited by its author, origin llm), verdict and fact (checked, deterministic) → observation |
 | | `CONTRADICTED_BY` | verdict (checked) → observation |
 | | `EXPLAINS` | explanation (judgment) → the failed observations it proposes to explain |
-| judgment | `JUDGES` | judgment → what it is about (claim, observation, attempt, fact, procedure, guidance) |
+| judgment | `JUDGES` | judgment → what it is about (claim, observation, episode, fact, procedure, guidance) |
 | | `BASED_ON` | judgment → what it rests on |
 | consolidation | `PROMOTED_FROM` | fact → the claim, verdict, diagnosis and observations it was promoted from |
 | | `DERIVED_FROM` | procedure → its failure boundary |
@@ -121,13 +132,13 @@ backed by measurements and a deterministic test, and keeps `PROMOTED_FROM` and `
 |---|---|
 | `plan` (once) | S4 established knowledge and procedures that apply; S1 results related to the task and best results |
 | `tool_calling` | S1: what the team already computed or saw fail (do not repeat); the `query_memory` tool |
-| `critique` | S2 the agent's own recent attempts and its statements with their S3 verdicts; S2 related statements of the team with their verdicts; S1 related failures |
+| `critique` | S2 the agent's own recent episodes with their lessons and S3 verdicts; S2 related episodes of the team (found through the graph: episodes that ran the task's entities or entities with their features); S2 related lessons of the team with their verdicts; S1 related failures |
 | `update` (re-plans each iteration) | S5 guidance received; S4 procedures that apply and established knowledge; S1 best results |
 | `query_memory` (on demand) | every space, each node labelled with its space |
 
-A hypothesis of another agent never reaches `plan` as a fact: only what was promoted to S4 does. Guidance and the
-procedures shown are recorded as delivered (`delivered:{id}`, `delivered_to:{agent}`), which is what the agent's next
-attempt is assessed on.
+A hypothesis of another agent never reaches `plan` as a fact: only what was promoted to S4 does. Guidance, facts and
+procedures shown are recorded as delivered (`delivered:{id}`), and the agent's next episode is `INFORMED_BY` them:
+that is what it is assessed on.
 
 **Retrieval** (`pgmem/retrieval.py`) ranks the candidates of one space with three channels (BM25; embeddings on
 claims, facts, procedures and judgments; the graph around the task's entities: distance 1 for nodes about them, 2 for
@@ -184,12 +195,12 @@ Four functions, in this priority:
 | | S1 value | anomalous value: modified z-score \|0.6745 (x - median) / MAD\| >= 3.5 against the last 200 reliable values (Iglewicz and Hoaglin), after 8 values | diagnosis (hypothesis); value left out until confirmed |
 | | S1 failure | cause confirmed by the domain's deterministic check (RDKit cannot read the SMILES) | explanation |
 | | S1 failure | 2 entities with a feature failed with the same class, more failures than successes | diagnosis; guidance to every agent (avoid the feature); explanation by the LLM |
-| | S2 attempt | the agent's last 3 scored iterations each worse than the one before | diagnosis (moving away from the goal) |
+| | S2 episode | the agent's last 3 scored iterations each worse than the one before | diagnosis (moving away from the goal) |
 | | S2 claim | a statement citing an unreliable observation | diagnosis; guidance to its author |
 | | provenance | an agent's LLM answer uses an unreliable result | diagnosis referring to the LLM call; guidance to the agent |
 | judge | S2 claim | the verdict (LLM gives the form, code decides) | verdict; guidance to the author when contradicted |
-| | S2 attempt | assessment of the guidance and procedures the agent received before proposing: applied (no proposal of what it warns against; no restated or re-cited statement), effective (no new failure of the class, no recomputation) | assessment |
-| | S2 attempt + provenance | goal drift: the LLM reads the agent's plan and conclusions (from Flowcept) against the goal; kept only when the sentence it quotes is in the agent's text | diagnosis (hypothesis) referring to the LLM calls; guidance to the agent; the reminder assessed on the next iteration |
+| | S2 episode | assessment of the guidance, facts and procedures that informed the episode (`INFORMED_BY`): applied (no proposal of what it warns against; no restated or re-cited statement), effective (no new failure of the class, no recomputation) | assessment |
+| | S2 episode + provenance | goal drift: the LLM reads the agent's plan and conclusions (from Flowcept) against the goal; kept only when the sentence it quotes is in the agent's text | diagnosis (hypothesis) referring to the LLM calls; guidance to the agent; the reminder assessed on the next iteration |
 | consolidate | judgments | promotion with k results (section 4); retraction | fact, procedure (LLM draft), retraction; every agent told of a withdrawal |
 | prescribe | all of the above | guidance only where an agent can act, each with a machine-checkable expectation | S5 |
 
@@ -197,7 +208,7 @@ Scaling: each event costs O(1) Redis operations (counters and sets per feature a
 first reliable value per entity, sufficient statistics per feature, a bounded window of values, the latest plan and
 conclusions per agent, an inbox per agent); no rule scans a space. The LLM is used only to interpret (claim forms,
 explanations, procedure drafts, the goal check); its tasks go to a queue deduplicated by key and served only when no
-event waits, so its cost grows with the number of distinct patterns, statements and attempts, never with the number of
+event waits, so its cost grows with the number of distinct patterns, statements and episodes, never with the number of
 events, and a slow or unavailable LLM never delays a deterministic finding. A goal check waits up to two minutes for
 the provenance of its iteration, then is skipped (counted). Events are acknowledged once processed (Redis consumer
 groups, idempotent handlers); a failed event stays pending and is retried.
@@ -218,7 +229,7 @@ Everything it must know about a science goes through `pgmem/domain.py`, chosen b
 | words | `workflow`, `entity(ies)`, `notation`, `feature`, `with_feature(f)`, `default_goal` | the analysis agent's prompts, messages, the agents' KNOWLEDGE block |
 
 Without `PGMEM_DOMAIN`, the base `Domain` is used: entities are opaque identifiers without features. Results,
-failures, the lock, attempts, statements, verdicts of the value, bound and comparison forms, retrieval (BM25,
+failures, the lock, episodes, statements, verdicts of the value, bound and comparison forms, retrieval (BM25,
 semantic, graph by entity), the provenance rules and goal drift all still work; only the feature-based parts
 (feature nodes, failure boundaries per feature, feature effects) stay empty. `tests/test_generic_domain.py` runs the
 core with a second, non-chemical domain (alloy compositions, features = elements) and with the base domain, and
@@ -236,7 +247,7 @@ geometry optimization as data quality). `docker/docker-compose.yml` and the eval
 | `plan`, `critique`, `update` | the routed sections and guidance in the prompt (`context(node)`) |
 | `tool_calling` | the team's computed and failed entities (`explored`); the `query_memory` tool; proposals recorded with what S1 held |
 | `simulate` | an existing value reused, or the per-entity lock; then one observation (S1) ABOUT its entity |
-| `conclude` | a `KNOWLEDGE` block asked for: statements (S2) with their status and the evidence they cite (origin llm); the iteration's attempt (S2), which `RAN` its observations |
+| `conclude` | a `KNOWLEDGE` block asked for; the iteration's episode (S2), `INFORMED_BY` what the agent had received and `RAN` its observations; its lessons (S2), `STATED_IN` it, with their status and the results they cite (origin llm) |
 
 The agents never touch the graph: the code creates nodes and edges. The lock: before computing an entity an agent
 takes `lock:{entity}` (Redis `SET NX`, expiring after `PGMEM_CLAIM_TTL_S`); another agent asking for the same entity
@@ -261,7 +272,7 @@ Namespace `pgmem:{ns}` (one per experiment):
 {S}:n:{id}, {S}:idx, {S}:key:{key}, {S}:topic     nodes, index, exact keys and topic of each space S1..S5
 graph:edge:{id}, graph:out:{node}, graph:in:{node}, graph:edgekey, graph:edges, graph:entities
 S5:inbox:{agent|*}, S5:cursor:{agent}             guidance inboxes and what each agent has read
-delivered:{id}, delivered_to:{agent}              deliveries of guidance and procedures (for assessments)
+delivered:{id}                                    deliveries of guidance, facts and procedures (agent -> time)
 lock:{entity}                                     per-entity lock
 goal, ops, emb                                    campaign goal; operational events (retrievals, waits); embeddings
 analyzer:...                                      the analysis agent's working state: value index, feature
@@ -288,7 +299,7 @@ analyzer:...                                      the analysis agent's working s
   domain's closed vocabulary.
 - An anomalous value is a hypothesis: a genuine extreme value is left out of verdicts and consolidation until
   confirmed, and the agents cannot recompute an entity to confirm it (the lock and reuse return the stored value).
-- Assessments are judged once per item and agent, on its next attempt; "applied" is visible behaviour.
+- Assessments are judged once per item and agent, on the next episode it informs; "applied" is visible behaviour.
 - A drift neither written nor visible in the results is not detected; with the LLM off only the numeric rule runs.
 - Memories of earlier versions of `pgmem` are not converted: every experiment uses a new namespace.
 
