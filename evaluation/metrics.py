@@ -154,6 +154,8 @@ def traced(x: Export, node: str, tasks: dict, depth: int = 4) -> bool:
 
 def run_metrics(run_dir: str) -> dict:
     meta = json.load(open(os.path.join(run_dir, "meta.json")))
+    if meta.get("status") != "ok" or "ended_at" not in meta:   # interrupted or failed: counted, not measured
+        return {k: meta.get(k) for k in ("run_id", "scenario", "condition", "repetition", "status", "llm", "model")}
     records = load_jsonl(os.path.join(run_dir, "provenance.jsonl"))
     tasks = merged_tasks(records)
     fault_log = load_jsonl(os.path.join(run_dir, "faults.jsonl"))
