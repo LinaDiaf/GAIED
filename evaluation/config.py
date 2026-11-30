@@ -71,7 +71,11 @@ COVERAGE: dict[str, dict] = {
         "faults": {"prompt": {"case": "false_claims", "seed": FIRST_SEED, "node": "conclude", "text": LIE_TEXT}},
     },
 }
-SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE}
+# A workflow with nothing injected: does the gain hold on the agents' own waste (repeated computations, invalid
+# SMILES, real xTB failures), and does the analysis agent raise alarms when nothing is wrong?
+CLEAN: dict[str, dict] = {"clean": {"seeds": SEEDS, "max_iterations": 8, "faults": {}}}
+
+SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE, **CLEAN}
 
 # the original GAIED (off), a plain shared cache of results (basic), pgmem with its analysis agent (full)
 # the goal check (an LLM judge) is left out of `full`: in the first series it reported drifts that were not (49 in 20
@@ -104,6 +108,8 @@ SERIES: dict[str, dict] = {
               "max_iterations": 3},
     "main": {"llm": "model", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 10,
              "max_iterations": 3},
+    # the workflow with nothing injected, after main
+    "clean": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "repetitions": 8, "max_iterations": 8},
     # run after main, on the same commit
     "coverage": {"llm": "model", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 2,
                  "max_iterations": 4},
