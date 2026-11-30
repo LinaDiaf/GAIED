@@ -22,7 +22,6 @@ import json
 import math
 import os
 import random
-import re
 import statistics as st
 import sys
 import urllib.request
