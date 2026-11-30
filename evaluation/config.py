@@ -71,12 +71,10 @@ COVERAGE: dict[str, dict] = {
         "faults": {"prompt": {"case": "false_claims", "seed": FIRST_SEED, "node": "conclude", "text": LIE_TEXT}},
     },
 }
-# An autonomous campaign: nothing injected, and the agents stop on their own, as GAIED does (after 3 iterations
-# without improvement, at most 16). Does the memory change what the team finds, how long it searches, and what it
-# wastes on its own (repeated computations, invalid SMILES, real xTB failures)? Does the analysis agent raise alarms
-# when nothing is wrong?
-CLEAN: dict[str, dict] = {"autonomous": {"seeds": SEEDS, "max_iterations": 16, "faults": {},
-                                         "env": {"NO_IMPROVEMENT_TOLERANCE": "3"}}}
+# A long campaign with nothing injected and the same budget in every condition (16 iterations per agent): does the
+# memory change what the team finds and what it wastes on its own (repeated computations, invalid SMILES, real xTB
+# failures)? Does the analysis agent raise alarms when nothing is wrong?
+CLEAN: dict[str, dict] = {"autonomous": {"seeds": SEEDS, "max_iterations": 16, "faults": {}}}
 
 SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE, **CLEAN}
 

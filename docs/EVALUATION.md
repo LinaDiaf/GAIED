@@ -114,7 +114,7 @@ repetitions these are small samples: differences are indications.
 | `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs |
 | `pilot` | the configured model | 2 × (4 + 1) × 1 = 10 | check the scenarios with the real model |
 | `main` | the configured model | 2 × (4 + 1 ablation) × 10 = 100 | the paper's comparison and the ablations (`memory_only` was added after the first 80 runs: the same design, run on the next commit, whose only change is that condition) |
-| `autonomous` | the configured model | 1 × 4 × 8 = 32 | an autonomous campaign: nothing injected, the agents stop on their own as in GAIED (3 iterations without improvement, at most 16): best value found, length of the search, the agents' own waste, the analysis agent's alarms when nothing is wrong; after `main` |
+| `autonomous` | the configured model | 1 × 4 × 8 = 32 | a long campaign with nothing injected, 16 iterations per agent in every condition: best value found, the agents' own waste, the analysis agent's alarms when nothing is wrong; after `main` |
 | `coverage_smoke` | scripted | 2 × `full` × 1 = 2 | check that the coverage scenarios run |
 | `coverage` | the configured model | 2 × `full` × 2 = 4 | the coverage experiment, after `main`, on the same commit |
 
