@@ -733,6 +733,8 @@ PAIRED = [("wasted computations", "wasted_computations"), ("failed", "failed_com
           ("proposals already known", "proposals_already_known"),
           ("phase 1 failing motif share, 2nd half", "phase1_failing_motif_share_second_half"),
           ("phase 2 failing motif share, 2nd half", "phase2_failing_motif_share_second_half")]
+PAIRED_AUTONOMOUS = [("best IE, true", "best_value_true"), ("iterations", "iterations_completed"),
+                     ("computations", "computations"), ("valid distinct molecules", "valid_distinct_molecules")]
 T_CRIT = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26, 10: 2.23, 11: 2.20,
           12: 2.18, 13: 2.16, 14: 2.14}
 
@@ -744,11 +746,12 @@ def _paired(groups: dict, scenario: str, ref: str = "full") -> list[str]:
     others = [(c, rs) for (s, c), rs in sorted(groups.items(), key=_order) if s == scenario and c != ref]
     if not base or not others:
         return []
+    cols = PAIRED + (PAIRED_AUTONOMOUS if scenario == "autonomous" else [])
     out = ["", f"Paired differences with `{ref}` (condition - {ref}; t over repetitions, * at the 5 % level):", "",
-           "| condition | " + " | ".join(n for n, _ in PAIRED) + " |", "|---" * (len(PAIRED) + 1) + "|"]
+           "| condition | " + " | ".join(n for n, _ in cols) + " |", "|---" * (len(cols) + 1) + "|"]
     for c, rs in others:
         cells = []
-        for _, key in PAIRED:
+        for _, key in cols:
             d = [r[key] - base[r["repetition"]][key] for r in rs if r["status"] == "ok" and r["repetition"] in base
                  and isinstance(r.get(key), (int, float)) and isinstance(base[r["repetition"]].get(key), (int, float))]
             if len(d) < 2:

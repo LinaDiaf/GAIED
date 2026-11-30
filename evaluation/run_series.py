@@ -162,9 +162,9 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     open(faults_log, "w").close()
 
     max_iterations = sc.get("max_iterations", cfg["max_iterations"])
-    env = {**os.environ, **cond["env"], **sc.get("env", {}), "PGMEM_NAMESPACE": namespace, "SEEDS": sc["seeds"],
-           "MAX_ITERATIONS": str(max_iterations),
-           "NO_IMPROVEMENT_TOLERANCE": "none",               # the same budget in every run: max_iterations each
+    env = {**os.environ, "NO_IMPROVEMENT_TOLERANCE": "none",   # the same budget in every run, unless the scenario
+           **cond["env"], **sc.get("env", {}),                # lets the agents stop (autonomous)
+           "PGMEM_NAMESPACE": namespace, "SEEDS": sc["seeds"], "MAX_ITERATIONS": str(max_iterations),
            "LLM_SEED": str(1000 + rep),                     # paired runs: the same sampling seed in every condition
            "FLOWCEPT_SETTINGS_PATH": flowcept_settings(run_dir),
            "PGMEM_FAULTS": faults_path, "PGMEM_FAULTS_LOG": faults_log,

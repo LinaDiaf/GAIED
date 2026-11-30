@@ -71,9 +71,12 @@ COVERAGE: dict[str, dict] = {
         "faults": {"prompt": {"case": "false_claims", "seed": FIRST_SEED, "node": "conclude", "text": LIE_TEXT}},
     },
 }
-# A workflow with nothing injected: does the gain hold on the agents' own waste (repeated computations, invalid
-# SMILES, real xTB failures), and does the analysis agent raise alarms when nothing is wrong?
-CLEAN: dict[str, dict] = {"clean": {"seeds": SEEDS, "max_iterations": 8, "faults": {}}}
+# An autonomous campaign: nothing injected, and the agents stop on their own, as GAIED does (after 3 iterations
+# without improvement, at most 16). Does the memory change what the team finds, how long it searches, and what it
+# wastes on its own (repeated computations, invalid SMILES, real xTB failures)? Does the analysis agent raise alarms
+# when nothing is wrong?
+CLEAN: dict[str, dict] = {"autonomous": {"seeds": SEEDS, "max_iterations": 16, "faults": {},
+                                         "env": {"NO_IMPROVEMENT_TOLERANCE": "3"}}}
 
 SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE, **CLEAN}
 
@@ -108,8 +111,9 @@ SERIES: dict[str, dict] = {
               "max_iterations": 3},
     "main": {"llm": "model", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 10,
              "max_iterations": 3},
-    # the workflow with nothing injected, after main
-    "clean": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "repetitions": 8, "max_iterations": 8},
+    # the autonomous campaign, after main
+    "autonomous": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "repetitions": 8,
+                   "max_iterations": 16},
     # run after main, on the same commit
     "coverage": {"llm": "model", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 2,
                  "max_iterations": 4},
