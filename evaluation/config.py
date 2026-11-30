@@ -80,13 +80,15 @@ FULL = {"PGMEM_MODE": "full", "PGMEM_GOAL_CHECK": "0"}
 CONDITIONS: dict[str, dict] = {
     "off": {"env": {"PGMEM_MODE": "off"}, "analyzer": False},
     "basic": {"env": {"PGMEM_MODE": "basic"}, "analyzer": False},
+    # the whole memory (S1, S2, routed sections, retrieval) without the analysis agent: no S3, S4, S5
+    "memory_only": {"env": FULL, "analyzer": False},
     "full": {"env": FULL, "analyzer": True},
     # ablations, each run with the one scenario whose claim it tests (a scenario's "ablations")
     "full_no_guidance": {"env": {**FULL, "PGMEM_GUIDANCE": "0"}, "analyzer": True},   # judges and consolidates, no S5
     "full_no_gating": {"env": {**FULL, "PGMEM_GATING": "0"}, "analyzer": True},       # retrieval by relevance only
 }
 
-BASE = ["off", "basic", "full"]          # every scenario; a scenario's ablations are added when a series has "ablations"
+BASE = ["off", "basic", "memory_only", "full"]   # every scenario; a scenario's ablations are added when a series has "ablations"
 
 # llm: "scripted" (no model, minutes) or "ollama" (the model given by OLLAMA_URL / OLLAMA_MODEL in the environment);
 # max_iterations applies unless a scenario sets its own

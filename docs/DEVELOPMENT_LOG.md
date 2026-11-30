@@ -191,3 +191,7 @@ pgmem-v4.2: the same budget in every run (GAIED's no-improvement stop off in the
 on `unconverged_results`; `evaluation/stance.py`, an LLM judge, blind to the condition, of whether each answer uses or
 doubts an unreliable result, checked against labels written by a person; paired differences with `full` in the
 summary.
+
+`memory_only` (the whole memory without the analysis agent) was added to the main series while its first 80 runs were
+running: `basic` shares only results, so `full` against `basic` mixed the memory and the analysis agent. The 20
+`memory_only` runs come from the next commit, whose only change is that condition; the other runs are unchanged.

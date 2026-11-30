@@ -15,15 +15,16 @@ without propagating wrong knowledge? Two experiments, run on the same code versi
 
 ## Conditions
 
-| | `off` | `basic` | `full` |
-|---|---|---|---|
-| Observations shared and reused, per-molecule lock | | yes | yes |
-| Team's computed molecules listed at experiment selection | | yes | yes, with failures |
-| Experiences written by the agents (S2), routed memory sections in `plan`, `critique`, `update`, `query_memory` | | | yes |
-| Analysis agent reading the memory and Flowcept: judgments (S3), consolidation (S4), guidance (S5) | | | yes |
+| | `off` | `basic` | `memory_only` | `full` |
+|---|---|---|---|---|
+| Observations shared and reused, per-molecule lock | | yes | yes | yes |
+| Team's computed molecules listed at experiment selection | | yes | yes, with failures | yes, with failures |
+| Experiences written by the agents (S2), routed memory sections in `plan`, `critique`, `update`, `query_memory` | | | yes | yes |
+| Analysis agent reading the memory and Flowcept: judgments (S3), consolidation (S4), guidance (S5), reliability-gated retrieval | | | | yes |
 
 `off` is the original GAIED; `basic` is a plain shared cache of results, the answer to "is the gain only from sharing
-results?". The goal check (an LLM judge of the agents' plans) is left out of `full`: in the first main series it
+results?"; `memory_only` is the whole memory without the analysis agent, so `full` against `memory_only` is the effect
+of the analysis agent and its use of the provenance, the memory being the same. The goal check (an LLM judge of the agents' plans) is left out of `full`: in the first main series it
 reported 49 drifts in 20 runs, almost all agents reporting failures or doubting the results. The coverage experiment
 measures it on its own (`goal_drift`).
 
@@ -109,10 +110,10 @@ repetitions these are small samples: differences are indications.
 
 | Series | LLM | Runs | Purpose |
 |---|---|---|---|
-| `smoke` | scripted | 2 × (3 + 1) × 1 = 8 | check that everything runs |
+| `smoke` | scripted | 2 × (4 + 1) × 1 = 10 | check that everything runs |
 | `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs |
-| `pilot` | the configured model | 2 × (3 + 1) × 1 = 8 | check the scenarios with the real model |
-| `main` | the configured model | 2 × (3 + 1 ablation) × 10 = 80 | the paper's comparison and the ablations |
+| `pilot` | the configured model | 2 × (4 + 1) × 1 = 10 | check the scenarios with the real model |
+| `main` | the configured model | 2 × (4 + 1 ablation) × 10 = 100 | the paper's comparison and the ablations (`memory_only` was added after the first 80 runs: the same design, run on the next commit, whose only change is that condition) |
 | `coverage_smoke` | scripted | 2 × `full` × 1 = 2 | check that the coverage scenarios run |
 | `coverage` | the configured model | 2 × `full` × 2 = 4 | the coverage experiment, after `main`, on the same commit |
 
