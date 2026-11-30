@@ -162,8 +162,9 @@ def run_one(series: str, cfg: dict, scenario: str, condition: str, rep: int, out
     open(faults_log, "w").close()
 
     max_iterations = sc.get("max_iterations", cfg["max_iterations"])
-    env = {**os.environ, **cond["env"], "PGMEM_NAMESPACE": namespace, "SEEDS": sc["seeds"],
+    env = {**os.environ, **cond["env"], **sc.get("env", {}), "PGMEM_NAMESPACE": namespace, "SEEDS": sc["seeds"],
            "MAX_ITERATIONS": str(max_iterations),
+           "NO_IMPROVEMENT_TOLERANCE": "none",               # the same budget in every run: max_iterations each
            "LLM_SEED": str(1000 + rep),                     # paired runs: the same sampling seed in every condition
            "FLOWCEPT_SETTINGS_PATH": flowcept_settings(run_dir),
            "PGMEM_FAULTS": faults_path, "PGMEM_FAULTS_LOG": faults_log,
@@ -236,7 +237,9 @@ def main(argv: list[str] | None = None) -> int:
     os.makedirs(out_root, exist_ok=True)
     conditions = [c for c in cfg["conditions"] if not a.only or c in a.only]
     scenarios = [s for s in cfg["scenarios"] if not a.scenarios or s in a.scenarios]
-    runs = [(s, c, r) for r in range(1, cfg["repetitions"] + 1) for s in scenarios for c in conditions]
+    runs = [(s, c, r) for r in range(1, cfg["repetitions"] + 1) for s in scenarios
+            for c in conditions + [x for x in (SCENARIOS[s].get("ablations", []) if cfg.get("ablations") else [])
+                                   if not a.only or x in a.only]]
     print(f"series {a.series}: {len(runs)} runs ({cfg['llm']} LLM)", flush=True)
     failed = 0
     for i, (s, c, r) in enumerate(runs, 1):

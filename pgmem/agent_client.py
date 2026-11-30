@@ -269,20 +269,20 @@ class MemoryClient:
 
     def _retrieve(self, space: str, q: retrieval.Query, gated: list | None = None, **kw) -> list:
         return retrieval.retrieve(self.s, space, q, self.cfg.retrieval_limit, retrieval.CHANNELS, self.emb,
-                                  gated=gated, **kw)
+                                  gated=gated, gate=self.cfg.gating, **kw)
 
     def _procedures(self, q: retrieval.Query) -> list[tuple[Node, str]]:
         return [(p, why) for p in self.s.all("S4", ("proc",)) if (why := retrieval.applicable(p, q, self.s))][
             :self.cfg.retrieval_limit]
 
     def _best(self, exclude: set) -> list[Node]:
-        values = [o for o in self._observations("value") if retrieval.flag_of(self.s, o) is None]
+        values = [o for o in self._observations("value") if not self.cfg.gating or retrieval.flag_of(self.s, o) is None]
         return [o for o in ranked(values) if o.id not in exclude][:BEST]
 
     def _sections(self, node: str, q: retrieval.Query) -> tuple[list, dict, list]:
         """(sections as (title, nodes, line function), retrieved nodes with their channel ranks, items to mark as
         delivered)."""
-        d = lambda n: retrieval.describe(self.s, n, self.agent)  # noqa: E731
+        d = lambda n: retrieval.describe(self.s, n, self.agent, self.cfg.gating)  # noqa: E731
         hits, out, deliver, self._gated = {}, [], [], []
         want = ROUTES.get(node, ())
 
@@ -360,7 +360,7 @@ class MemoryClient:
             for n, _, r in self._retrieve(sp, q, gated):
                 hits[n.id] = r
                 task = retrieval.task_of(n)
-                lines.append(f"[{sp} {n.type} {n.id}] {retrieval.describe(self.s, n, self.agent)}"
+                lines.append(f"[{sp} {n.type} {n.id}] {retrieval.describe(self.s, n, self.agent, self.cfg.gating)}"
                              + (f" (Flowcept task {task})" if task else ""))
         self.s.emit("memory_query", {"agent": self.agent, "iteration": self.iteration, "entities": q.entities,
                                      "question": question[:300], "entity": entity, "ranks": hits,

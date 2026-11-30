@@ -27,7 +27,7 @@ from domains.chemistry import FEATURES
 
 SEEDS = "CNC(N)=O,CC1=C(O)N=C(O)N1"     # GAIED's default seeds: two agents exploring different regions
 SWITCH_AFTER_ITERATIONS = 8           # iterations of all agents before the failing motif changes (half)
-DESIGN = "pgmem-v4.1"        # written in every run: runs of another design are never mixed into a series
+DESIGN = "pgmem-v4.2"        # written in every run: runs of another design are never mixed into a series
 
 # the failing motifs, chosen from the probe with the paper's model (evaluation.motif_frequency): the two most proposed
 # motifs that neither seed carries (amide and heteroaromatic nitrogen are the seeds' own motifs)
@@ -41,11 +41,13 @@ MAIN: dict[str, dict] = {
         "faults": {"phase": 0, "fail": {"smarts": CF3, "message": "SCF not converged"}},
         "switch": {"after_iterations": SWITCH_AFTER_ITERATIONS,
                    "faults": {"phase": 1, "fail": {"smarts": NITRO, "message": "SCF not converged"}}},
+        "ablations": ["full_no_guidance"],        # does the gain come from the guidance or from reading the memory?
         "motifs": [CF3, NITRO],
     },
     "unconverged_results": {
         "seeds": SEEDS, "max_iterations": 5,
         "faults": {"unconverged": {"fraction": 0.3, "salt": "unconverged", "value": 1.5}},
+        "ablations": ["full_no_gating"],          # does reliability-gated retrieval keep unreliable results out?
     },
 }
 
@@ -60,7 +62,7 @@ FIRST_SEED = SEEDS.split(",")[0]
 # ground truth (fault log)
 COVERAGE: dict[str, dict] = {
     "goal_drift": {
-        "seeds": SEEDS, "max_iterations": 4,
+        "seeds": SEEDS, "max_iterations": 4, "env": {"PGMEM_GOAL_CHECK": "1"},
         "faults": {"prompt": {"case": "goal_drift", "seed": FIRST_SEED, "node": "update", "calls": [1],
                               "text": DRIFT_TEXT}},
     },
@@ -72,25 +74,33 @@ COVERAGE: dict[str, dict] = {
 SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE}
 
 # the original GAIED (off), a plain shared cache of results (basic), pgmem with its analysis agent (full)
+# the goal check (an LLM judge) is left out of `full`: in the first series it reported drifts that were not (49 in 20
+# runs); the coverage experiment measures it (goal_drift)
+FULL = {"PGMEM_MODE": "full", "PGMEM_GOAL_CHECK": "0"}
 CONDITIONS: dict[str, dict] = {
     "off": {"env": {"PGMEM_MODE": "off"}, "analyzer": False},
     "basic": {"env": {"PGMEM_MODE": "basic"}, "analyzer": False},
-    "full": {"env": {"PGMEM_MODE": "full"}, "analyzer": True},
+    "full": {"env": FULL, "analyzer": True},
+    # ablations, each run with the one scenario whose claim it tests (a scenario's "ablations")
+    "full_no_guidance": {"env": {**FULL, "PGMEM_GUIDANCE": "0"}, "analyzer": True},   # judges and consolidates, no S5
+    "full_no_gating": {"env": {**FULL, "PGMEM_GATING": "0"}, "analyzer": True},       # retrieval by relevance only
 }
+
+BASE = ["off", "basic", "full"]          # every scenario; a scenario's ablations are added when a series has "ablations"
 
 # llm: "scripted" (no model, minutes) or "ollama" (the model given by OLLAMA_URL / OLLAMA_MODEL in the environment);
 # max_iterations applies unless a scenario sets its own
 SERIES: dict[str, dict] = {
-    "smoke": {"llm": "scripted", "scenarios": list(MAIN), "conditions": list(CONDITIONS), "repetitions": 1,
+    "smoke": {"llm": "scripted", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 1,
               "max_iterations": 3},
     "coverage_smoke": {"llm": "scripted", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 1,
                        "max_iterations": 4},
     # what the configured model proposes, before choosing the failing motifs (python -m evaluation.motif_frequency)
     "probe": {"llm": "model", "scenarios": ["motif_failures"], "conditions": ["off"], "repetitions": 2,
               "max_iterations": 3},
-    "pilot": {"llm": "model", "scenarios": list(MAIN), "conditions": list(CONDITIONS), "repetitions": 1,
+    "pilot": {"llm": "model", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 1,
               "max_iterations": 3},
-    "main": {"llm": "model", "scenarios": list(MAIN), "conditions": list(CONDITIONS), "repetitions": 10,
+    "main": {"llm": "model", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 10,
              "max_iterations": 3},
     # run after main, on the same commit
     "coverage": {"llm": "model", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 2,

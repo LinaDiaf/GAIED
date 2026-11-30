@@ -56,7 +56,8 @@ async def main() -> int:
                         XTBConfig(),
                         molecule,
                         int(os.environ.get('MAX_ITERATIONS', '20')),   # max_iterations  # [gaied-docker patch]
-                        3,   # no_improvement_tolerance
+                        (None if os.environ.get('NO_IMPROVEMENT_TOLERANCE', '3').lower() in ('0', 'none')  # [pgmem]
+                         else int(os.environ.get('NO_IMPROVEMENT_TOLERANCE', '3'))),   # no_improvement_tolerance
                     ),
                 ),
             )

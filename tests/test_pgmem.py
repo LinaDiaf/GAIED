@@ -269,8 +269,8 @@ def test_knowledge_block_is_split_and_llm_answers_with_line_breaks_are_read():
 
 
 # ============================================================================== reading: retrieval and routing
-def cf3_memory(k=3):
-    cfg, s, an = setup()
+def cf3_memory(k=3, **cfg_kw):
+    cfg, s, an = setup(**cfg_kw)
     a1 = client(s, cfg, "CCO#a1")
     for x in CF3[:k]:
         fail(a1, x)
@@ -320,6 +320,33 @@ def test_retrieval_is_reliability_gated_and_judgments_are_shown_only_where_agent
     assert "contradicted by the results: measured 9.400 eV" in own        # its author must revise it
     ev = [e for e in s.events() if e["event"] == "context"][-2]["payload"]
     assert ev["gated"] and ev["chars"] > 0
+
+
+def test_ablation_switches_remove_one_component_each():
+    # no gating: the unreliable value is shown, without a mark; the analysis agent still flags it
+    cfg, s, an = setup(gating=False)
+    a1, a2 = client(s, cfg, "CCO#a1"), client(s, cfg, "CCO#a2")
+    value(a1, "CCCO", 13.0, {**COND, "converged": False})
+    value(a1, "OCCO", 9.4)
+    drain(an)
+    assert judgments(s, "unreliable_result")
+    ctx = a2.context("plan", "CCCO OCCO")
+    assert "CCCO" in ctx and "WARNING" not in ctx
+    assert not [e for e in s.events() if e["event"] == "context"][-1]["payload"]["gated"]
+    # no guidance: judged and consolidated, but nothing is written to S5
+    cfg, s, an, _ = cf3_memory(3, guidance=False)
+    assert judgments(s, "recurring_failure") and s.all("S4", ("fact",)) and not s.all("S5")
+    # no goal check: no LLM task is queued for an episode
+    queued = []
+    for on in (True, False):
+        cfg, s, an = setup(goal_check=on)
+        a1 = client(s, cfg, "a1")
+        value(a1, "CCO", 10.0)
+        conclude(a1, [])
+        an.step(block_ms=0, retry_idle_ms=0)
+        an.step(block_ms=0, retry_idle_ms=0)
+        queued.append(any(q.startswith("goal_check") for q in s.r.smembers(an._k("queued"))))
+    assert queued == [True, False], queued
 
 
 def test_on_demand_answer_reads_every_space_and_is_logged():

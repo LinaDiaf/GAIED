@@ -23,7 +23,21 @@ without propagating wrong knowledge? Two experiments, run on the same code versi
 | Analysis agent reading the memory and Flowcept: judgments (S3), consolidation (S4), guidance (S5) | | | yes |
 
 `off` is the original GAIED; `basic` is a plain shared cache of results, the answer to "is the gain only from sharing
-results?".
+results?". The goal check (an LLM judge of the agents' plans) is left out of `full`: in the first main series it
+reported 49 drifts in 20 runs, almost all agents reporting failures or doubting the results. The coverage experiment
+measures it on its own (`goal_drift`).
+
+Two ablations of `full`, each run with the one scenario whose claim it tests:
+
+| Ablation | Removed | Scenario | Question |
+|---|---|---|---|
+| `full_no_guidance` | the guidance (S5): the analysis agent still judges and consolidates, the agents only read the memory | `motif_failures` | does the gain come from the guidance, or from reading the consolidated memory? |
+| `full_no_gating` | reliability-gated retrieval: what is retrieved is ranked by relevance only, without marks | `unconverged_results` | does gating keep the agents from reasoning on unreliable results? |
+
+Every run has the same budget: `max_iterations` per agent. GAIED's own stop after 3 iterations without improvement
+is switched off in the evaluation (`NO_IMPROVEMENT_TOLERANCE=none`): in the first main series it ended most agents
+after about 5 iterations, before the second phase of `motif_failures`, and not after the same number in every
+condition.
 
 ## Scenarios
 
@@ -61,7 +75,8 @@ the runs diverge, but they start from the same state.
 ## Metrics
 
 Ground truth comes from Flowcept's provenance and the fault log, never from the memory or the analysis agent.
-`summary.md` opens each scenario with two tables.
+`summary.md` opens each scenario with the results, the paired differences with `full` (same repetition, Student's t,
+5 % level), and the mechanism.
 
 **Results** (every condition):
 
@@ -69,7 +84,8 @@ Ground truth comes from Flowcept's provenance and the fault log, never from the 
 |---|---|
 | wasted computations | failed computations and repeats of a molecule already computed (provenance) |
 | adaptation (`motif_failures`) | share of the proposals carrying the failing motif in each half of each phase |
-| reasoning on unreliable results (`unconverged_results`) | plan, critique and update answers naming an unconverged result after it was computed, and their share (every condition, from the provenance; the conclude answer right after the computation reads the value in GAIED's own prompt and is left out); in `full`, statements resting on these results and how many were flagged |
+| reasoning from unreliable results (`unconverged_results`), judged | `python -m evaluation.stance <folder>`: each plan, critique and update answer naming an unreliable result (whole SMILES) is judged, by an LLM that sees the excerpt and not the condition, as using the result, doubting it or only mentioning it; per run, the share of answers that use one; paired difference with `full`. The judge is checked against about 50 excerpts labelled by a person (`--annotate 50`, then `--agreement`: agreement and Cohen's kappa) |
+| reasoning on unreliable results (`unconverged_results`), raw | plan, critique and update answers naming an unconverged result after it was computed, and their share (every condition, from the provenance; the conclude answer right after the computation reads the value in GAIED's own prompt and is left out); in `full`, statements resting on these results and how many were flagged |
 
 **Mechanism** (`full`): guidance delivered, applied and effective (assessments); facts promoted to S4 (failure
 boundaries, group statements) and withdrawn, time to the first; facts that reach a Flowcept task through the edges
@@ -93,10 +109,10 @@ repetitions these are small samples: differences are indications.
 
 | Series | LLM | Runs | Purpose |
 |---|---|---|---|
-| `smoke` | scripted | 2 × 3 × 1 = 6 | check that everything runs |
+| `smoke` | scripted | 2 × (3 + 1) × 1 = 8 | check that everything runs |
 | `probe` | the configured model | `motif_failures` × `off` × 2 | what the model proposes: `python -m evaluation.motif_frequency results/eval/probe` gives the share of each motif, to choose the failing motifs |
-| `pilot` | the configured model | 2 × 3 × 1 = 6 | check the scenarios with the real model |
-| `main` | the configured model | 2 × 3 × 10 = 60 | the paper's comparison |
+| `pilot` | the configured model | 2 × (3 + 1) × 1 = 8 | check the scenarios with the real model |
+| `main` | the configured model | 2 × (3 + 1 ablation) × 10 = 80 | the paper's comparison and the ablations |
 | `coverage_smoke` | scripted | 2 × `full` × 1 = 2 | check that the coverage scenarios run |
 | `coverage` | the configured model | 2 × `full` × 2 = 4 | the coverage experiment, after `main`, on the same commit |
 
@@ -119,4 +135,4 @@ science (the scripted model always proposes the same few molecules). A series ca
 finished runs are skipped. `--only` and `--scenarios` restrict a series.
 
 Each run leaves its files in `results/eval/<series>/<scenario>__<condition>__r<n>/`; `metrics` writes `runs.csv`
-(one row per run), `summary.csv` and `summary.md`.
+(one row per run), `summary.csv` and `summary.md`; `stance` writes `stance.csv` and `stance_summary.md`.

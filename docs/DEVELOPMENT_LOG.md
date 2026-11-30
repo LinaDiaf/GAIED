@@ -175,3 +175,19 @@ problems:
 
 Main series: 10 repetitions, `motif_failures` with 8 iterations (switch after 8 iterations of the two agents),
 `unconverged_results` with 5. The coverage experiment keeps `goal_drift` and `false_claims`.
+
+## Second main series (pgmem-v4.1, 60 runs) and design pgmem-v4.2
+
+With 10 repetitions, `full` reduced, against both `off` and `basic`, the repeated computations (5.3 to 1.1, paired
+t = -3.7 and -3.3), the repeated failures (4.9 and 6.8 to 2.3) and the proposals of molecules already computed (23 to
+15); `basic` did no better than `off`. The failing-motif share fell (0.22 to 0.09) without reaching the 5 % level.
+Three limits: GAIED's stop after 3 iterations without improvement ended the agents after about 5 of the 8 iterations,
+so the second phase barely ran; the share of answers naming an unconverged result did not differ between conditions,
+but in `full` most of them doubted it (42 of 63, against 17 of 66 in `off`), which only a judgment of each answer can
+measure; the goal check still reported 49 drifts in 20 runs.
+
+pgmem-v4.2: the same budget in every run (GAIED's no-improvement stop off in the evaluation); the goal check out of
+`full` (kept in the coverage experiment); two ablations, `full_no_guidance` on `motif_failures` and `full_no_gating`
+on `unconverged_results`; `evaluation/stance.py`, an LLM judge, blind to the condition, of whether each answer uses or
+doubts an unreliable result, checked against labels written by a person; paired differences with `full` in the
+summary.

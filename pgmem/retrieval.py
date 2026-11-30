@@ -120,11 +120,11 @@ def graph_neighborhood(q: Query, cands: list[Node], store: MemoryStore) -> list[
 
 
 def retrieve(store: MemoryStore, space: str, q: Query, limit: int, channels: tuple, emb: Embedder | None = None,
-             types: tuple | None = None, keep=None, scan: int = 500, gated: list | None = None) \
+             types: tuple | None = None, keep=None, scan: int = 500, gated: list | None = None, gate: bool = True) \
         -> list[tuple[Node, float, dict]]:
     """The `limit` best nodes of a space for the query: (node, fused score, rank in each channel). Relevance ranks,
     reliability gates: a node the judgment layer invalidated (reliable() is False) is not shown; the ids of those that
-    would have been are appended to `gated`."""
+    would have been are appended to `gated`. gate=False (ablation): relevance only."""
     cands = [n for n in store.recent(space, scan, types) if keep is None or keep(n)]
     if not cands:
         return []
@@ -146,7 +146,7 @@ def retrieve(store: MemoryStore, space: str, q: Query, limit: int, channels: tup
     for i in sorted(fused, key=lambda i: (-fused[i], -by_id[i].created_at)):
         if len(out) >= limit:
             break
-        if reliable(store, by_id[i]):
+        if not gate or reliable(store, by_id[i]):
             out.append((by_id[i], fused[i], ranks[i]))
         elif gated is not None:
             gated.append(i)
@@ -276,7 +276,7 @@ def _verdict(store: MemoryStore, c: Node, own: bool) -> str:
     return v.data["verdict"]
 
 
-def _episode(store: MemoryStore, ep: Node, viewer: str | None) -> str:
+def _episode(store: MemoryStore, ep: Node, viewer: str | None, gate: bool = True) -> str:
     """An episode as context -> decision -> outcome -> lessons (for another agent, only its reliable lessons)."""
     out = episode_outcome(store, ep)
     told = [store.get(e["target"]) for e in store.graph.outgoing(ep.id, ["INFORMED_BY"])]
@@ -284,14 +284,14 @@ def _episode(store: MemoryStore, ep: Node, viewer: str | None) -> str:
     def shown(o: Node) -> str:
         if o.kind == "failed":
             return f"{o.key} (failed)"
-        bad = own and flag_of(store, o)              # the agent's own result, judged unreliable: it must know
+        bad = gate and own and flag_of(store, o)     # the agent's own result, judged unreliable: it must know
         return f"{o.key} ({o.data['value']:.4g}" + (", unreliable)" if bad else ")")
     own = viewer == ep.author
     ran = [("reused " if o.id in out["reused_ids"] else "") + shown(o) for o in out["observations"]]
     lessons = []
     for e in store.graph.incoming(ep.id, ["STATED_IN"]):
         c = store.get(e["source"])
-        if c is not None and (own or reliable(store, c)):
+        if c is not None and (own or not gate or reliable(store, c)):
             lessons.append(f"\"{c.text[:120]}\" ({_verdict(store, c, own)})")
     result = ("no reliable value" if out["best"] is None else
               f"best {out['best']:.4g} {DOMAIN.unit}".rstrip() + (", improved its best" if out["improved"]
@@ -301,19 +301,20 @@ def _episode(store: MemoryStore, ep: Node, viewer: str | None) -> str:
             + (f"; lessons: {'; '.join(lessons)}" if lessons else ""))
 
 
-def describe(store: MemoryStore, n: Node, viewer: str | None = None) -> str:
+def describe(store: MemoryStore, n: Node, viewer: str | None = None, gate: bool = True) -> str:
     """One line for a node, as an agent (`viewer`) sees it: completed with what the other spaces say about it only
-    where the agent has something to do with it (its own contradicted lessons, the explanation of a failure)."""
+    where the agent has something to do with it (its own contradicted lessons, the explanation of a failure).
+    gate=False (ablation): no reliability mark on a result."""
     if n.type == "obs":
         if n.kind == "failed":
             expl = [store.get(e["source"]) for e in store.graph.incoming(n.id, ["EXPLAINS"])]
             expl = [x for x in expl if x is not None and x.type == "jdg"]
             return n.text + (f" (proposed explanation: {expl[-1].data.get('explanation', expl[-1].text)})"
                              if expl else "")
-        why = flag_of(store, n)
+        why = flag_of(store, n) if gate else None
         return n.text + (f" (WARNING, unreliable: {why})" if why else "")
     if n.type == "att":
-        return _episode(store, n, viewer)
+        return _episode(store, n, viewer, gate)
     if n.type == "clm":
         return (f"{n.text} [{n.author}, declared {n.data['epistemic_status']}; "
                 f"{_verdict(store, n, n.author == viewer)}]")

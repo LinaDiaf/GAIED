@@ -329,6 +329,8 @@ analyzer:...                                      the analysis agent's working s
 | `PGMEM_DOMAIN` | unset (compose and evaluation: `domains.chemistry`) | the module of the domain (`pgmem/domain.py`) |
 | `PGMEM_GOAL` | the domain's `default_goal` | the campaign goal, written in the memory if it has none |
 | `PGMEM_PROMOTION_K` | `3` | independent results needed to promote a generalization to S4 |
+| `PGMEM_GUIDANCE`, `PGMEM_GATING`, `PGMEM_GOAL_CHECK` | `1` | components the evaluation's ablations switch off: the analysis agent's guidance (S5), reliability-gated retrieval, the goal check |
+| `NO_IMPROVEMENT_TOLERANCE` | `3` | GAIED's stop after that many iterations without improvement (`none`: off; the evaluation's setting) |
 | `PGMEM_EMBED_MODEL`, `OLLAMA_URL` | `nomic-embed-text`, `http://localhost:11434` | embedding model of the semantic channel |
 | `FLOWCEPT_SETTINGS_PATH` | | Flowcept settings; the analysis agent reads the provenance when they publish online |
 | `PGMEM_FAULTS`, `PGMEM_FAULTS_LOG` | unset | fault injection (`evaluation/faults.py`) and its ground-truth log |

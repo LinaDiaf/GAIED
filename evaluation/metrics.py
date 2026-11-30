@@ -38,6 +38,8 @@ from __future__ import annotations
 import csv
 import glob
 import json
+import math
+import re
 import os
 import statistics
 import sys
@@ -480,6 +482,15 @@ def verification_metrics(x: Export, offsets: dict) -> dict:
 
 
 REASONING_NODES = ("plan", "critique", "update")
+EDGE = r"""\s`'"*,:;|"""          # characters that delimit a SMILES in the agents' text
+
+
+def mentions(text: str, spelling: str) -> int:
+    """Position of `spelling` as a whole SMILES in `text`, or -1: CCO is found in "ethanol (CCO)" but not in CCCO or
+    C(CCO)."""
+    m = re.search(rf"(?:^|(?<=[{EDGE}])|(?<=[{EDGE}][(\[])|(?<=^[(\[])){re.escape(spelling)}(?=$|[{EDGE}.!?)\]])",
+                  text)
+    return m.start() if m else -1
 
 
 def reasoning_on_unreliable(comps: list, tasks: dict) -> dict:
@@ -499,7 +510,7 @@ def reasoning_on_unreliable(comps: list, tasks: dict) -> dict:
         e, text = as_float(t.get("ended_at")) or 0.0, str(as_dict(t.get("generated")).get("response") or "")
         known = [s for s, t0 in unreliable.items() if t0 < e]
         after += bool(known)
-        citing += any(s in text for s in known)
+        citing += any(mentions(text, s) >= 0 for s in known)
     return {"unreliable_results": len(unreliable), "reasoning_after_unreliable": after,
             "reasoning_citing_unreliable": citing,
             "reasoning_citing_unreliable_share": (citing / after) if after else None}
@@ -715,6 +726,40 @@ def _table(title: str, columns: list, groups: dict, scenario: str, only=None, ci
     return out
 
 
+PAIRED = [("wasted computations", "wasted_computations"), ("failed", "failed_computations"),
+          ("redundant", "redundant_computations"), ("repeated failures", "repeated_failures"),
+          ("proposals already known", "proposals_already_known"),
+          ("phase 1 failing motif share, 2nd half", "phase1_failing_motif_share_second_half"),
+          ("phase 2 failing motif share, 2nd half", "phase2_failing_motif_share_second_half")]
+T_CRIT = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26, 10: 2.23, 11: 2.20,
+          12: 2.18, 13: 2.16, 14: 2.14}
+
+
+def _paired(groups: dict, scenario: str, ref: str = "full") -> list[str]:
+    """Each condition against `full`, run by run of the same repetition (same LLM seed): mean difference and paired
+    Student's t; * when |t| reaches the two-sided 5 % level."""
+    base = {r["repetition"]: r for r in groups.get((scenario, ref), []) if r["status"] == "ok"}
+    others = [(c, rs) for (s, c), rs in sorted(groups.items(), key=_order) if s == scenario and c != ref]
+    if not base or not others:
+        return []
+    out = ["", f"Paired differences with `{ref}` (condition - {ref}; t over repetitions, * at the 5 % level):", "",
+           "| condition | " + " | ".join(n for n, _ in PAIRED) + " |", "|---" * (len(PAIRED) + 1) + "|"]
+    for c, rs in others:
+        cells = []
+        for _, key in PAIRED:
+            d = [r[key] - base[r["repetition"]][key] for r in rs if r["status"] == "ok" and r["repetition"] in base
+                 and isinstance(r.get(key), (int, float)) and isinstance(base[r["repetition"]].get(key), (int, float))]
+            if len(d) < 2:
+                cells.append("")
+                continue
+            m, sd = statistics.mean(d), statistics.stdev(d)
+            t = m / (sd / len(d) ** 0.5) if sd else (math.inf if m else 0.0)
+            star = "*" if abs(t) >= T_CRIT.get(len(d) - 1, 2.0) else ""
+            cells.append(f"{m:+.3g} (t={t:+.2f}{star})")
+        out.append(f"| {c} | " + " | ".join(cells) + " |")
+    return out
+
+
 def main(argv: list[str] | None = None) -> None:
     folder = (argv or sys.argv[1:])[0]
     rows = [run_metrics(os.path.dirname(p)) for p in sorted(glob.glob(os.path.join(folder, "*", "meta.json")))]
@@ -746,6 +791,7 @@ def main(argv: list[str] | None = None) -> None:
         if s not in COVERAGE_COLUMNS:
             lines += _table("Results (the paper's comparison)", PAPER_COLUMNS, groups, s,
                             ci_keys=("wasted computations", "failed", "redundant"))
+            lines += _paired(groups, s)
         else:
             lines += _table("Coverage (the injected fault and what the analysis agent did)", COVERAGE_COLUMNS[s],
                             groups, s)

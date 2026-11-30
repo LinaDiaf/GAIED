@@ -208,6 +208,8 @@ class Analyzer:
     def _guide(self, message: str, problem_type: str, status: str, applies: list[str], target: str = "*",
                check: dict | None = None) -> str | None:
         """Guidance (S5) to an agent (or "*"), linked to what it applies."""
+        if not self.cfg.guidance:                # ablation: the agents only read the memory
+            return None
         g = guidance(message, problem_type, status, target, check or {}, self.cfg.campaign_id)
         gid = self.s.add_guidance(g)
         for t in dict.fromkeys(applies):
@@ -494,7 +496,8 @@ class Analyzer:
     # ================================================================== monitor and judge: episodes
     def _on_episode(self, a: Node) -> None:
         away = self._moving_away(a)
-        self._defer("goal_check", a.id, episode=a.id, moving_away=away)
+        if self.cfg.goal_check:
+            self._defer("goal_check", a.id, episode=a.id, moving_away=away)
 
     def _score(self, a: Node) -> float | None:
         """How close an iteration's own reliable results are to the goal: the mean of their scores."""

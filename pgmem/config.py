@@ -26,6 +26,10 @@ class Config:
     memory_queries: int = 2                 # rounds of query_memory questions allowed before deciding
     claim_ttl_s: int = 600                  # a per-entity lock left by a crashed agent expires after this
     analyzer_group: str = "analyzer"
+    # components that the evaluation's ablations switch off (all on by default)
+    guidance: bool = True                   # the analysis agent writes guidance (S5)
+    gating: bool = True                     # retrieval leaves out, and marks, what the judgments found unreliable
+    goal_check: bool = True                 # the analysis agent checks the agents' plans against the goal (LLM)
 
     @property
     def enabled(self) -> bool:
@@ -50,4 +54,9 @@ class Config:
             promotion_k=int(os.environ.get("PGMEM_PROMOTION_K", "3")),
             embed_model=os.environ.get("PGMEM_EMBED_MODEL", "nomic-embed-text"),
             embed_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
+            guidance=_on("PGMEM_GUIDANCE"), gating=_on("PGMEM_GATING"), goal_check=_on("PGMEM_GOAL_CHECK"),
         )
+
+
+def _on(name: str) -> bool:
+    return os.environ.get(name, "1").strip().lower() not in ("0", "false", "no", "off")
