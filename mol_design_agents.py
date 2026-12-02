@@ -24,6 +24,7 @@ from langgraph.graph import START
 from langgraph.graph import StateGraph
 from rdkit import Chem
 from rdkit.Chem import AllChem
+from domains.chemistry import CANDIDATE_RULE, candidate_issue  # [goal] what counts as a molecule
 from xtb.ase.calculator import XTB
 
 from academy.agent import action
@@ -474,11 +475,17 @@ class XTBSimulationAgent(Agent):
     async def compute_ionization_energy(self, smiles: str) -> float:
         """Compute the ionization energy for the given molecule.
 
+        Only the campaign's candidates are computed: neutral, closed-shell molecules in one piece, not isolated
+        atoms, ions or very small molecules; any other is refused without computation.
+
         Args:
             smiles: SMILES string to evaluate
         Returns:
             Ionization energy in Ha
         """
+        issue = candidate_issue(smiles)  # [goal] checked before any computation, in every condition
+        if issue:
+            raise ValueError(f'{smiles} is not a candidate for this campaign: {issue}. Propose {CANDIDATE_RULE}.')
         if smiles in self.molecule_cache:
             return self.molecule_cache[smiles]
         memory = getattr(self, 'memory', None)  # [pgmem] experiment selection: existing result
@@ -659,6 +666,7 @@ class XTBSimulationAgent(Agent):
                     HumanMessage(
                         content=(
                             'Look for molecules with high ionization energy '
+                            f'({CANDIDATE_RULE}) '  # [goal]
                             f'starting with the molecule {state.seed}'
                             + mem_ctx  # [pgmem]
                         ),
@@ -946,6 +954,7 @@ class XTBSimulationAgent(Agent):
                             'experiment your lab is capable of running is '
                             'calculating the ionization energy of proposed '
                             'molecules.'
+                            f' Candidates: {CANDIDATE_RULE}.'  # [goal]
                         ),
                     ),
                     HumanMessage(

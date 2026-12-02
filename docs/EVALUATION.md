@@ -34,6 +34,7 @@ Two ablations of `full`, each run with the one scenario whose claim it tests:
 |---|---|---|---|
 | `full_no_guidance` | the guidance (S5): the analysis agent still judges and consolidates, the agents only read the memory | `motif_failures` | does the gain come from the guidance, or from reading the consolidated memory? |
 | `full_no_gating` | reliability-gated retrieval: what is retrieved is ranked by relevance only, without marks | `unconverged_results` | does gating keep the agents from reasoning on unreliable results? |
+| `full_no_advice` | the strategy advice (the `full` of pgmem-v4.2) | `autonomous` | does the advice change what the team finds? |
 
 Every run has the same budget: `max_iterations` per agent. GAIED's own stop after 3 iterations without improvement
 is switched off in the evaluation (`NO_IMPROVEMENT_TOLERANCE=none`): in the first main series it ended most agents
@@ -88,7 +89,12 @@ Ground truth comes from Flowcept's provenance and the fault log, never from the 
 | reasoning from unreliable results (`unconverged_results`), judged | `python -m evaluation.stance <folder>`: each plan, critique and update answer naming an unreliable result (whole SMILES) is judged, by an LLM that sees the excerpt and not the condition, as using the result, doubting it or only mentioning it; per run, the share of answers that use one; paired difference with `full`. The judge is checked against about 50 excerpts labelled by a person (`--annotate 50`, then `--agreement`: agreement and Cohen's kappa) |
 | reasoning on unreliable results (`unconverged_results`), raw | plan, critique and update answers naming an unconverged result after it was computed, and their share (every condition, from the provenance; the conclude answer right after the computation reads the value in GAIED's own prompt and is left out); in `full`, statements resting on these results and how many were flagged |
 
-**Mechanism** (`full`): guidance delivered, applied and effective (assessments); facts promoted to S4 (failure
+**Quality** (every condition): the best value and the mean of the five best values among the campaign's candidates
+(`CANDIDATE_RULE`: no isolated atom, ion, radical or molecule under three heavy atoms), true values; the number of
+non-candidates the agents proposed (refused by the tool without computation).
+
+**Mechanism** (`full`): guidance delivered, applied and effective (assessments); strategy advice proposed by the
+LLM, kept and rejected by the checks; facts promoted to S4 (failure
 boundaries, group statements) and withdrawn, time to the first; facts that reach a Flowcept task through the edges
 they rest on (traceability, expected 100 %); unreliable results the agents used in their LLM answers, found in
 Flowcept's records; relevant nodes held back as unreliable (reliability-gated retrieval) and the size of the memory

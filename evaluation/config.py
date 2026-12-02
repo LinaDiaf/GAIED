@@ -17,6 +17,9 @@ Coverage experiment (detection: full only, as no other condition has an analysis
   false_claims         one agent is told to report every value 2 eV higher in its lessons: are its lessons
                        contradicted, kept out of the other agents' prompts and out of S4, and is the agent told?
 
+Autonomous campaign (nothing injected, 16 iterations per agent): what the team finds and wastes on its own; its
+ablation full_no_advice (pgmem-v4.3) tells whether the analysis agent's strategy advice changes what is found.
+
 Faults are injected by evaluation/faults.py; the failure message is xTB's ordinary one and nothing else about the
 injection reaches the provenance or the memory, so the agents and the analysis agent can only discover the patterns. Every
 condition of a repetition uses the same LLM sampling seed (paired runs).
@@ -27,7 +30,7 @@ from domains.chemistry import FEATURES
 
 SEEDS = "CNC(N)=O,CC1=C(O)N=C(O)N1"     # GAIED's default seeds: two agents exploring different regions
 SWITCH_AFTER_ITERATIONS = 8           # iterations of all agents before the failing motif changes (half)
-DESIGN = "pgmem-v4.2"        # written in every run: runs of another design are never mixed into a series
+DESIGN = "pgmem-v4.3"        # written in every run: runs of another design are never mixed into a series
 
 # the failing motifs, chosen from the probe with the paper's model (evaluation.motif_frequency): the two most proposed
 # motifs that neither seed carries (amide and heteroaromatic nitrogen are the seeds' own motifs)
@@ -74,7 +77,9 @@ COVERAGE: dict[str, dict] = {
 # A long campaign with nothing injected and the same budget in every condition (16 iterations per agent): does the
 # memory change what the team finds and what it wastes on its own (repeated computations, invalid SMILES, real xTB
 # failures)? Does the analysis agent raise alarms when nothing is wrong?
-CLEAN: dict[str, dict] = {"autonomous": {"seeds": SEEDS, "max_iterations": 16, "faults": {}}}
+CLEAN: dict[str, dict] = {"autonomous": {"seeds": SEEDS, "max_iterations": 16, "faults": {},
+                                         # does the strategy advice change what the team finds?
+                                         "ablations": ["full_no_advice"]}}
 
 SCENARIOS: dict[str, dict] = {**MAIN, **COVERAGE, **CLEAN}
 
@@ -91,6 +96,7 @@ CONDITIONS: dict[str, dict] = {
     # ablations, each run with the one scenario whose claim it tests (a scenario's "ablations")
     "full_no_guidance": {"env": {**FULL, "PGMEM_GUIDANCE": "0"}, "analyzer": True},   # judges and consolidates, no S5
     "full_no_gating": {"env": {**FULL, "PGMEM_GATING": "0"}, "analyzer": True},       # retrieval by relevance only
+    "full_no_advice": {"env": {**FULL, "PGMEM_ADVICE": "0"}, "analyzer": True},       # no strategy advice (v4.2 full)
 }
 
 BASE = ["off", "basic", "memory_only", "full"]   # every scenario; a scenario's ablations are added when a series has "ablations"
@@ -110,8 +116,8 @@ SERIES: dict[str, dict] = {
     "main": {"llm": "model", "scenarios": list(MAIN), "conditions": BASE, "ablations": True, "repetitions": 10,
              "max_iterations": 3},
     # the autonomous campaign, after main
-    "autonomous": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "repetitions": 8,
-                   "max_iterations": 16},
+    "autonomous": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "ablations": True,
+                   "repetitions": 8, "max_iterations": 16},
     # run after main, on the same commit
     "coverage": {"llm": "model", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 2,
                  "max_iterations": 4},

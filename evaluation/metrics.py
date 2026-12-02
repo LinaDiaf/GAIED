@@ -152,6 +152,17 @@ def traced(x: Export, node: str, tasks: dict, depth: int = 4) -> bool:
     return False
 
 
+def _candidate_quality(values: list, offsets: dict) -> dict:
+    """Best and top-5 mean of the true values of the campaign's candidates (one value per molecule)."""
+    best: dict[str, float] = {}
+    for k, v in values:
+        if chem.candidate_issue(k) is None:
+            best[k] = max(best.get(k, v - offsets.get(k, 0.0)), v - offsets.get(k, 0.0))
+    top = sorted(best.values(), reverse=True)
+    return {"candidates_found": len(best), "best_candidate_true": top[0] if top else None,
+            "top5_candidates_true": statistics.mean(top[:5]) if len(top) >= 5 else None}
+
+
 def run_metrics(run_dir: str) -> dict:
     meta = json.load(open(os.path.join(run_dir, "meta.json")))
     if meta.get("status") != "ok" or "ended_at" not in meta:   # interrupted or failed: counted, not measured
@@ -213,6 +224,11 @@ def run_metrics(run_dir: str) -> dict:
         "valid_results": len(values), "valid_distinct_molecules": len({k for k, _ in values}),
         "best_value_reported": max((v for _, v in values), default=None),
         "best_value_true": max((v - offsets.get(k, 0.0) for k, v in values), default=None),
+        # the same on the campaign's candidates only (domains.chemistry.CANDIDATE_RULE): isolated atoms and very
+        # small molecules ([He], H2O...) do not count as found molecules
+        **_candidate_quality(values, offsets),
+        "non_candidate_proposals": sum(1 for p in proposals if (k := entity_of(p)) and chem.parses(k)
+                                       and chem.candidate_issue(k) is not None),
         "agent_llm_calls": sum(1 for t in tasks.values() if t.get("subtype") == "llm_call"),
         "faults_injected": len(faults), "computations_logged": len(computation_log),
     })
@@ -240,6 +256,7 @@ def run_metrics(run_dir: str) -> dict:
     m["analysis_task_wait_s"] = round(st("task_wait_seconds") / n_tasks, 1) if n_tasks else None
     dur = (meta.get("campaign_ended_at") or meta["ended_at"]) - meta["started_at"]
     m["analysis_time_share"] = round(st("event_seconds") / dur, 3) if dur > 0 and x.stats else None
+    m.update({f"advice_{k}": int(st(f"advice_{k}")) for k in ("proposed", "kept", "rejected")} if x.stats else {})
     if "provenance_records" in x.stats:   # absent: not measured (no provenance source)
         expected = {r["task_id"] for r in records if r.get("task_id") and is_relevant(r)}
         m["provenance_expected"] = len(expected)
@@ -644,6 +661,7 @@ MECHANISM_COLUMNS = [
     ("relevant nodes held back as unreliable", "gated_unreliable"), ("memory section size (chars)", "memory_section_chars"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("analysis time share", "analysis_time_share"),
     ("LLM task wait (s)", "analysis_task_wait_s"),
+    ("strategy advice proposed / kept / rejected", ("advice_proposed", "advice_kept", "advice_rejected")),
 ]
 SUMMARY_COLUMNS = [
     ("runs ok", None), ("iterations", "iterations_completed"), ("computations", "computations"),
@@ -651,7 +669,8 @@ SUMMARY_COLUMNS = [
     ("invalid SMILES (repeated)", ("invalid_smiles_attempts", "invalid_smiles_repeated")),
     ("failed", "failed_computations"), ("repeated failures", "repeated_failures"),
     ("proposals already known", "proposals_already_known"), ("best IE, true (secondary)", "best_value_true"),
-    ("duration (s)", "duration_s"), ("agent LLM calls", "agent_llm_calls"),
+    ("best candidate / top-5 candidates, true", ("best_candidate_true", "top5_candidates_true")),
+    ("non-candidates proposed", "non_candidate_proposals"), ("duration (s)", "duration_s"), ("agent LLM calls", "agent_llm_calls"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("LLM task wait (s)", "analysis_task_wait_s"),
 ]
 MEMORY_COLUMNS = [
@@ -733,7 +752,8 @@ PAIRED = [("wasted computations", "wasted_computations"), ("failed", "failed_com
           ("proposals already known", "proposals_already_known"),
           ("phase 1 failing motif share, 2nd half", "phase1_failing_motif_share_second_half"),
           ("phase 2 failing motif share, 2nd half", "phase2_failing_motif_share_second_half")]
-PAIRED_AUTONOMOUS = [("best IE, true", "best_value_true"), ("iterations", "iterations_completed"),
+PAIRED_AUTONOMOUS = [("best IE, true", "best_value_true"), ("best candidate, true", "best_candidate_true"),
+                     ("top-5 candidates, true", "top5_candidates_true"), ("iterations", "iterations_completed"),
                      ("computations", "computations"), ("valid distinct molecules", "valid_distinct_molecules")]
 T_CRIT = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57, 6: 2.45, 7: 2.36, 8: 2.31, 9: 2.26, 10: 2.23, 11: 2.20,
           12: 2.18, 13: 2.16, 14: 2.14}

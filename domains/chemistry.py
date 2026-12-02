@@ -7,6 +7,7 @@ pgmem/domain.py. The evaluation also uses the functions below (features, similar
 from __future__ import annotations
 
 import math
+import os
 import re
 
 try:
@@ -57,6 +58,37 @@ def data_quality_issues(value, conditions: dict) -> list[str]:
     if conditions.get("converged") is False:
         issues.append(f"geometry optimization did not converge ({conditions.get('opt_steps')} steps)")
     return issues
+
+
+# ---------------------------------------------------------------------------------------------- the goal's candidates
+# What counts as a molecule for the campaign. Without this rule the agents maximize the ionization energy with isolated
+# atoms and very small species ([He] 34 eV, [Ne] 32 eV, HF, H2O, CH4 in the v4 series), which are no candidates for
+# molecular design. The same rule is written in the agents' prompts, enforced by GAIED's tool before any computation
+# and applied by the evaluation's quality measures.
+MIN_HEAVY_ATOMS = int(os.environ.get("GOAL_MIN_HEAVY_ATOMS", "3"))
+CANDIDATE_RULE = (f"neutral, closed-shell molecules in one piece with at least {MIN_HEAVY_ATOMS} heavy (non-hydrogen) "
+                  "atoms; isolated atoms, ions, radicals, salts and very small molecules such as H2O, CH4, HF, N2 or "
+                  "CO are not candidates")
+
+
+def candidate_issue(smiles: str) -> str | None:
+    """Why a molecule is not a candidate of the campaign, or None. A SMILES RDKit cannot read is left to the
+    workflow (it fails as an invalid SMILES, as before)."""
+    if Chem is None:
+        return None
+    mol = Chem.MolFromSmiles(str(smiles).strip())
+    if mol is None:
+        return None
+    from rdkit.Chem import Descriptors
+    if len(Chem.GetMolFrags(mol)) > 1:
+        return "it has several separate fragments"
+    if Chem.GetFormalCharge(mol) != 0:
+        return f"it is an ion (net charge {Chem.GetFormalCharge(mol):+d})"
+    if Descriptors.NumRadicalElectrons(mol):
+        return "it has unpaired electrons (a radical or an isolated atom)"
+    if mol.GetNumHeavyAtoms() < MIN_HEAVY_ATOMS:
+        return f"it has {mol.GetNumHeavyAtoms()} heavy atom(s), fewer than {MIN_HEAVY_ATOMS}"
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- structure
@@ -161,8 +193,9 @@ class Chemistry(Domain):
     computation = "compute_ionization_energy"         # GAIED's tool and Parsl task
     invalid_class = "invalid_smiles"
     feature_names = tuple(f for f in FEATURES if f not in GENERIC)
-    # the goal GAIED gives its agents in their own prompt ("Look for molecules with high ionization energy")
-    default_goal = "find molecules with high ionization energy"
+    # the goal GAIED gives its agents in their own prompt ("Look for molecules with high ionization energy"), with the
+    # campaign's rule for what counts as a molecule (CANDIDATE_RULE, also in the agents' prompts)
+    default_goal = f"find molecules with high ionization energy ({CANDIDATE_RULE})"
 
     def canonical(self, smiles: str) -> str:
         return canonical(smiles)
@@ -180,7 +213,11 @@ class Chemistry(Domain):
         return features(smiles) - GENERIC
 
     def with_feature(self, f: str) -> str:
-        return f"molecules with a {f.replace('_', ' ')} group"
+        name = f.replace('_', ' ')
+        return f"molecules with {'an' if name[:1] in 'aeiou' else 'a'} {name} group"
+
+    def candidate_issue(self, smiles: str) -> str | None:
+        return candidate_issue(smiles)
 
     def data_quality_issues(self, value, conditions: dict) -> list[str]:
         return data_quality_issues(value, conditions)

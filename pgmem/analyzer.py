@@ -27,8 +27,18 @@ Four functions, in this order of priority:
                 failures than successes) and a statement about a group of entities supported with k results per
                 group; retraction when later results stop supporting them; a procedure drafted (LLM) per boundary
   prescribe     guidance (S5) only where an agent can act on it, each with a machine-checkable expectation
+  advise        strategy advice to improve the results, not on every event: when an agent has not improved its best
+                result for PGMEM_ADVICE_STAGNATION iterations (to that agent), and for the team every
+                PGMEM_ADVICE_EVERY new reliable results. The LLM reads the evidence the code assembles (values by
+                feature, best entities, recent iterations, established knowledge, failures) and recommends to explore,
+                abandon or refine a direction; code keeps only the recommendations the numbers allow (known features,
+                candidate entities not computed yet, an abandoned direction poorer than the team's mean, no direction
+                the failures or the results already rule out), and each is assessed on the next iteration it informs
+                (applied: the agent followed it; effective: it broke the stagnation, or brought results above the
+                team's mean)
 
-The LLM is used only to interpret (claim forms, explanations of failures, procedure drafts, the goal check). Its
+The LLM is used to interpret (claim forms, explanations of failures, procedure drafts, the goal check) and to
+propose strategy advice, which code checks against the results before any agent sees it. Its
 work goes to a queue of its own, deduplicated by key and served only when no event waits, so that the deterministic
 findings are never delayed and its cost grows with the number of distinct patterns, statements and episodes, not
 with the number of events. Events are acknowledged once processed (Redis consumer groups, idempotent handlers); a
@@ -50,7 +60,7 @@ from . import verification
 from .config import Config
 from .domain import DOMAIN
 from .goal import quoted_in, score
-from .llm import DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, AnalysisLLM
+from .llm import ADVISE_STRATEGY, DRAFT_PROCEDURE, EXPLAIN_FAILURES, GOAL_CHECK, AnalysisLLM
 from .provenance import as_dict, as_float, make_source
 from .retrieval import active, episode_outcome, flag_of, record as track_record, retracted
 from .schema import ANALYST, Node, entity_node, fact, guidance, judgment, procedure
@@ -70,6 +80,10 @@ INTENT_KEPT = 20          # last plans and conclusions of each agent kept for th
 INTENT_WAIT_S = 120       # how long a goal check waits for the provenance of the agent's LLM calls
 PLAN_NODES = ("plan", "update")           # GAIED's nodes whose answer is the agent's plan
 _SMILES_CHAR = r"A-Za-z0-9@+\-\[\]()=#$/\\%."
+ADVICE_ACTIONS = ("explore", "abandon", "refine")
+ADVICE_MAX = 3            # recommendations kept per advice
+ADVICE_TOP = 8            # best entities shown to the LLM
+ADVICE_RECENT = 4         # recent iterations of the agent shown to the LLM
 
 
 def _as_text(v) -> str:
@@ -238,7 +252,7 @@ class Analyzer:
 
     def _on_task(self, task: str, p: dict) -> None:
         {"explain": self._task_explain, "draft": self._task_draft, "extract": self._task_extract,
-         "goal_check": self._task_goal_check}[task](p)
+         "goal_check": self._task_goal_check, "advise": self._task_advise}[task](p)
         self._stat("task_wait_seconds", time.time() - p["queued_at"])
         self._stat("tasks")
 
@@ -288,6 +302,7 @@ class Analyzer:
             self.s.r.sadd(self._k("ok", f), o.key)
         self._recheck(o.key, o.id)
         self._boundaries_after_success(o)
+        self._review_due()
 
     def _flag(self, o: Node, reason: str, rule: str, status: str) -> None:
         """An observation that should not be built on: judged (S3) and left out of verdicts and consolidation; the
@@ -326,6 +341,7 @@ class Analyzer:
         feats = sorted(DOMAIN.features(key)) if DOMAIN.valid(key) else []
         for f in feats or ["*"]:                  # "*": entities without any feature (e.g. not well-formed)
             self.s.r.sadd(self._k("fail", f, fclass), key)
+        self.s.r.sadd(self._k("failed_entities"), key)
         best = None
         for f in feats:
             n_fail, n_ok = self.s.r.scard(self._k("fail", f, fclass)), self.s.r.scard(self._k("ok", f))
@@ -498,6 +514,7 @@ class Analyzer:
         away = self._moving_away(a)
         if self.cfg.goal_check:
             self._defer("goal_check", a.id, episode=a.id, moving_away=away)
+        self._stagnation(a)
 
     def _score(self, a: Node) -> float | None:
         """How close an iteration's own reliable results are to the goal: the mean of their scores."""
@@ -550,6 +567,8 @@ class Analyzer:
                 self._no_longer_effective(item, a, jid)
 
     def _outcome(self, check: dict, a: Node, keys: set, outcome: list[Node]) -> tuple:
+        if check.get("advice"):
+            return self._advice_outcome(check, keys, outcome)
         if check.get("valid_entities"):
             return (all(DOMAIN.valid(k) for k in keys), None) if keys else (None, None)
         if check.get("reassess_obs") or check.get("revise_claim"):
@@ -678,6 +697,199 @@ class Analyzer:
             self._judge("assessment", "assessment", f"{gid}|{a.author}", f"goal reminder {gid} for {a.author}: "
                         f"applied {not drift}, effective {effective}", "observation", None, judges=[gid],
                         based_on=[a.id], data={"agent": a.author, "applied": not drift, "effective": effective})
+
+    # ================================================================== advise: strategy advice (LLM, checked by code)
+    def _advising(self) -> bool:
+        return self.cfg.advice and self.cfg.guidance
+
+    def _reliable_count(self) -> int:
+        return int(self.s.r.hlen(self.view.k_value))
+
+    def _stagnation(self, a: Node) -> None:
+        """Consecutive iterations of an agent that did not improve its best reliable result (an iteration without any
+        new reliable result counts as one); at PGMEM_ADVICE_STAGNATION of them, advice to that agent is queued for
+        the LLM and the count starts again."""
+        if not self._advising() or self.cfg.advice_stagnation <= 0:
+            return
+        key = self._k("stagnation", a.author)
+        if episode_outcome(self.s, a)["improved"]:
+            self.s.r.delete(key)
+            return
+        if self.s.r.incr(key) < self.cfg.advice_stagnation:
+            return
+        self.s.r.delete(key)
+        if self._reliable_count() >= self.cfg.advice_min_results:
+            self._defer("advise", f"stagnation|{a.id}", scope=a.author, episode=a.id)
+
+    def _review_due(self) -> None:
+        """Every PGMEM_ADVICE_EVERY new reliable results (and once the team has PGMEM_ADVICE_MIN_RESULTS), a review of
+        the team's strategy is queued for the LLM."""
+        if not self._advising() or self.cfg.advice_every <= 0:
+            return
+        if self.s.r.incr(self._k("since_review")) < self.cfg.advice_every:
+            return
+        n = self._reliable_count()
+        if n >= self.cfg.advice_min_results:
+            self.s.r.set(self._k("since_review"), 0)
+            self._defer("advise", f"review|{n}", scope="*")
+
+    def _advice_evidence(self, scope: str, episode_id: str | None) -> dict | None:
+        """What the LLM reads, assembled by code from the analysis agent's indexes: the reliable values of the
+        candidates, by feature, the best ones, the failures by feature, the established knowledge, the agent's recent
+        iterations (advice to one agent) and the advice already given to the same scope."""
+        values = {k: json.loads(v) for k, v in self.s.r.hgetall(self.view.k_value).items()}
+        cand = {k: v for k, v in values.items() if DOMAIN.candidate_issue(k) is None}
+        if len(cand) < self.cfg.advice_min_results:
+            return None
+        vals = [v for v, _ in cand.values()]
+        mean = statistics.fmean(vals)
+        by_feat: dict[str, list[float]] = {}
+        for k, (v, _) in cand.items():
+            for f in DOMAIN.features(k):
+                by_feat.setdefault(f, []).append(v)
+        stats = {f: (statistics.fmean(vs), len(vs)) for f, vs in by_feat.items()}
+        fails = {f: sum(self.s.r.scard(k) for k in self.s.r.scan_iter(self._k("fail", f, "*")))
+                 for f in DOMAIN.feature_names}
+        facts = [n for n in self.s.all("S4") if n.type == "fact" and active(self.s, n)]
+        boundaries = {e["target"][5:] for n in facts if n.kind == "failure_boundary"
+                      for e in self.g.outgoing(n.id, ["ABOUT"]) if e["target"].startswith("feat:")}
+        top = sorted(cand.items(), key=lambda kv: -score(kv[1][0]))[:ADVICE_TOP]
+        unit = f" {DOMAIN.unit}" if DOMAIN.unit else ""
+        lines = [f"Team: {len(vals)} reliable results on candidate {DOMAIN.entities}, mean {mean:.4g}{unit}, best "
+                 f"{max(vals, key=score):.4g}{unit}.",
+                 f"{DOMAIN.feature.capitalize()}s by mean value of the team's reliable results (best first):"]
+        lines += [f"- {f}: mean {m:.4g} (n={n}, failed computations={fails.get(f, 0)})"
+                  for f, (m, n) in sorted(stats.items(), key=lambda kv: -score(kv[1][0]))]
+        lines.append(f"{DOMAIN.feature.capitalize()}s not tried yet: "
+                     + (", ".join(f for f in DOMAIN.feature_names if f not in stats) or "none"))
+        lines += [f"Best {DOMAIN.entities}:"] + [f"- {k}: {v:.4g}" for k, (v, _) in top]
+        if facts:
+            lines += ["Established knowledge:"] + [f"- {n.text}" for n in facts]
+        based_on = [oid for _, (_, oid) in top]
+        best = max(vals, key=score)
+        if scope != "*":
+            eps = sorted((n for n in self.s.by_key("S2", scope) if n.type == "att"), key=lambda n: n.created_at)
+            outs = [(e, episode_outcome(self.s, e)) for e in eps]
+            lines.append(f"Recent iterations of the agent {scope} (its best result has not improved):")
+            for e, out in outs[-ADVICE_RECENT:]:
+                got = f"best {out['best']:.4g}" if out["best"] is not None else "no new reliable result"
+                lines.append(f"- iteration {e.data.get('iteration')}: computed "
+                             f"{', '.join(out['keys']) or 'nothing'}; {got}")
+            mine = [out["best"] for _, out in outs if out["best"] is not None]
+            best = max(mine, key=score) if mine else best     # the agent's own best: what it must beat
+            based_on += [e.id for e, _ in outs[-ADVICE_RECENT:]]
+        earlier = [g for g in self.s.all("S5") if g.data.get("problem_type") == "strategy"
+                   and g.data.get("target") == scope][-3:]
+        if earlier:
+            lines += ["Advice already given (do not repeat it):"] + [f"- {g.text}" for g in earlier]
+        computed = set(values) | self.s.r.smembers(self._k("failed_entities"))
+        return {"text": "\n".join(lines), "mean": mean, "n": len(vals), "stats": stats, "boundaries": boundaries,
+                "computed": computed, "best": best, "based_on": based_on}
+
+    def _task_advise(self, p: dict) -> None:
+        """Strategy advice: the LLM recommends from the evidence; code keeps what the numbers allow and writes a
+        diagnosis (S3) with every recommendation, kept or rejected and why, and guidance (S5) for each kept one."""
+        scope = p["scope"]
+        ev = self._advice_evidence(scope, p.get("episode"))
+        if ev is None:
+            return
+        ans = self._llm_json(ADVISE_STRATEGY, ev["text"])
+        recs = ans.get("recommendations") if isinstance(ans.get("recommendations"), list) else []
+        kept, rejected = [], []
+        for r in recs:
+            rec, why = self._check_advice(r, ev, scope) if isinstance(r, dict) else (None, "not an object")
+            if rec is None:
+                rejected.append({"recommendation": r, "why": why})
+            elif len(kept) < ADVICE_MAX:
+                kept.append(rec)
+        self._stat("advice_proposed", len(recs))
+        self._stat("advice_kept", len(kept))
+        self._stat("advice_rejected", len(rejected))
+        rule = "stagnation" if scope != "*" else "strategy_review"
+        what = (f"{scope} has not improved its best result for {self.cfg.advice_stagnation} iterations"
+                if scope != "*" else f"review of the team's strategy after {ev['n']} reliable results")
+        jid, new = self._judge("diagnosis", rule, p["key"], f"{what}: {len(kept)} recommendation(s) kept, "
+                               f"{len(rejected)} rejected by the checks", "observation", "strategy",
+                               judges=[p["episode"]] if p.get("episode") else [], based_on=ev["based_on"],
+                               data={"recommendations": kept, "rejected": rejected})
+        if not new:
+            return
+        for rec in kept:
+            self._guide(rec["message"], "strategy", "hypothesis", [jid], scope, rec["check"])
+
+    def _check_advice(self, r: dict, ev: dict, scope: str) -> tuple[dict | None, str]:
+        """A recommendation is kept only if the numbers allow it: a known action, features of the domain's
+        vocabulary, example entities that are well-formed candidates not computed yet; a direction to abandon must
+        have at least two results below the team's mean; a direction to explore or refine must not be ruled out by an
+        established failure boundary or by k results below the team's mean, and refining needs results to refine."""
+        action = str(r.get("action", "")).strip().lower()
+        if action not in ADVICE_ACTIONS:
+            return None, f"unknown action {action!r}"
+        feats = [str(f) for f in (r.get("features") or []) if isinstance(f, str)]
+        unknown = [f for f in feats if f not in DOMAIN.feature_names]
+        if unknown:
+            return None, f"unknown {DOMAIN.feature}(s): {', '.join(unknown)}"
+        examples, dropped = [], []
+        for x in r.get("examples") or []:
+            k = DOMAIN.canonical(str(x))
+            ok = DOMAIN.valid(k) and DOMAIN.candidate_issue(k) is None and k not in ev["computed"]
+            (examples if ok else dropped).append(k)
+        if action == "abandon":
+            examples = []                        # nothing to compute in a direction to abandon
+        if not feats and not examples:
+            return None, f"names no {DOMAIN.feature} and no new candidate"
+        facts = []
+        for f in feats:
+            m, n = ev["stats"].get(f, (None, 0))
+            if action == "abandon":
+                if n < 2 or score(m) >= score(ev["mean"]):
+                    return None, f"{f}: not shown to be poorer than the team's mean (n={n})"
+            else:
+                if f in ev["boundaries"]:
+                    return None, f"{f}: an established failure boundary rules it out"
+                if action == "refine" and n == 0:
+                    return None, f"{f}: no result to refine"
+                if n >= self.cfg.promotion_k and score(m) < score(ev["mean"]):
+                    return None, f"{f}: {n} results below the team's mean"
+            facts.append(f"{DOMAIN.with_feature(f)}: mean {m:.4g} over {n}" if n else
+                         f"{DOMAIN.with_feature(f)}: not tried yet")
+        unit = f" {DOMAIN.unit}" if DOMAIN.unit else ""
+        groups = " and ".join(DOMAIN.with_feature(f) for f in feats)
+        verb = {"explore": f"explore {groups or 'new candidates'}", "abandon": f"stop proposing {groups}",
+                "refine": f"refine around {groups or 'the best candidates'}"}[action]
+        if examples:
+            verb += f" (for instance {', '.join(examples[:3])})"
+        reason = _as_text(r.get("reason")).strip().rstrip(".")
+        message = (f"Strategy advice ({action}): {verb}." + (f" Reason: {reason}." if reason else "")
+                   + f" Data: {'; '.join(facts) or 'no group statistics'}; team mean {ev['mean']:.4g}{unit} over "
+                   f"{ev['n']} results.")
+        check = {"advice": action, "prefer_features": feats if action != "abandon" else [],
+                 "avoid_features": feats if action == "abandon" else [], "prefer_keys": examples[:3],
+                 "baseline_best": ev["best"], "baseline_mean": ev["mean"],
+                 "effective_if": "beats_best" if scope != "*" else "above_mean"}
+        return {"action": action, "features": feats, "examples": examples[:3], "dropped_examples": dropped,
+                "reason": reason, "message": message, "check": check}, ""
+
+    def _advice_outcome(self, check: dict, keys: set, outcome: list[Node]) -> tuple:
+        """Applied: the agent's next decision followed the advice (no entity with an abandoned feature; at least one
+        with a recommended feature or one of the example entities). Effective: it broke the stagnation (a new best
+        for advice to one agent) or brought results above the team's mean at the time of the advice."""
+        if not keys:
+            return None, None
+        prefer, avoid = set(check.get("prefer_features") or []), set(check.get("avoid_features") or [])
+        feats = [DOMAIN.features(k) for k in keys]
+        if avoid:
+            applied = not any(fs & avoid for fs in feats)
+        else:
+            applied = any(fs & prefer for fs in feats) or bool(set(check.get("prefer_keys") or []) & keys)
+        vals = [o.data["value"] for o in outcome if o.kind == "value" and flag_of(self.s, o) is None
+                and DOMAIN.candidate_issue(o.key) is None]
+        if not applied or not vals:
+            return applied, None
+        if check.get("effective_if") == "beats_best":
+            base = check.get("baseline_best")
+            return applied, None if base is None else score(max(vals, key=score)) > score(base)
+        return applied, score(statistics.fmean(vals)) > score(check["baseline_mean"])
 
     # ================================================================== provenance: what the agents read and wrote
     def _on_provenance(self, rec: dict) -> None:

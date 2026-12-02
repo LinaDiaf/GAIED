@@ -30,6 +30,12 @@ class Config:
     guidance: bool = True                   # the analysis agent writes guidance (S5)
     gating: bool = True                     # retrieval leaves out, and marks, what the judgments found unreliable
     goal_check: bool = True                 # the analysis agent checks the agents' plans against the goal (LLM)
+    # strategy advice (LLM, checked by code against the results): when an agent stagnates, and periodically for the
+    # team once enough new results have arrived
+    advice: bool = True
+    advice_stagnation: int = 3              # consecutive iterations of an agent without improving its best result
+    advice_every: int = 12                  # new reliable results between two reviews of the team's strategy (0: none)
+    advice_min_results: int = 8             # reliable results of the team before any advice
 
     @property
     def enabled(self) -> bool:
@@ -55,6 +61,10 @@ class Config:
             embed_model=os.environ.get("PGMEM_EMBED_MODEL", "nomic-embed-text"),
             embed_url=os.environ.get("OLLAMA_URL", "http://localhost:11434"),
             guidance=_on("PGMEM_GUIDANCE"), gating=_on("PGMEM_GATING"), goal_check=_on("PGMEM_GOAL_CHECK"),
+            advice=_on("PGMEM_ADVICE"),
+            advice_stagnation=int(os.environ.get("PGMEM_ADVICE_STAGNATION", "3")),
+            advice_every=int(os.environ.get("PGMEM_ADVICE_EVERY", "12")),
+            advice_min_results=int(os.environ.get("PGMEM_ADVICE_MIN_RESULTS", "8")),
         )
 
 

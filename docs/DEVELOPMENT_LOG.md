@@ -195,3 +195,13 @@ summary.
 `memory_only` (the whole memory without the analysis agent) was added to the main series while its first 80 runs were
 running: `basic` shares only results, so `full` against `basic` mixed the memory and the analysis agent. The 20
 `memory_only` runs come from the next commit, whose only change is that condition; the other runs are unchanged.
+
+pgmem-v4.3: what counts as a molecule is part of the goal. In the autonomous series the best values came from
+isolated atoms and very small species ([He] 34.3 eV, [Ne] 31.9 eV, H2O, CH4) in 3 to 6 of 8 runs per condition; the
+candidate rule (neutral, closed-shell, one piece, at least three heavy atoms) is now in GAIED's prompts and enforced by
+its tool before any computation, in every condition, and the quality measures count candidates only. The analysis
+agent gains strategy advice: in v4.2 its guidance only corrected (contradicted statements, unreliable results,
+failures), so it could not improve what the team finds (no quality difference between `full` and `memory_only`). When
+an agent stagnates, and periodically for the team, the LLM recommends to explore, abandon or refine a direction from
+evidence assembled by code; code keeps only what the numbers allow, and each recommendation is assessed. `full` now
+includes the advice; `full_no_advice` (the v4.2 `full`) is its ablation on the autonomous scenario.

@@ -2,8 +2,9 @@
 LLM access for the analysis agent: the same client as GAIED's agents (docker/local_llm.py: Ollama or an OpenAI-format
 API), or a scripted model (LLM_PROVIDER=scripted) for fast tests without any model.
 
-The analysis agent uses the LLM only where interpretation is needed; what it returns is stored as proposed
-(epistemic status hypothesis or explanation, edges of origin "llm"), never as a checked fact.
+The analysis agent uses the LLM where interpretation is needed and for strategy advice; what it returns is stored as
+proposed (epistemic status hypothesis or explanation, edges of origin "llm"), never as a checked fact, and strategy
+advice reaches the agents only after code has checked it against the results.
 """
 from __future__ import annotations
 
@@ -55,6 +56,18 @@ claim that can be checked against measured values (in <<UNIT>>). A subject is ei
 {"form": "none"}
 Write each <<ENTITY>> exactly as in the statement or in the list of measured <<ENTITIES>>. Answer with the JSON
 only.""")
+
+ADVISE_STRATEGY = _fill("""You advise a team of agents running a <<WORKFLOW>>; the campaign goal is given above. From
+the team's results below (computed values of the <<QUANTITY>>, grouped by <<FEATURE>>, the best <<ENTITIES>>, the
+recent iterations, the established knowledge and the failures), recommend how the search should change to find
+better <<ENTITIES>>. Typical recommendations: explore a new direction when the search stagnates, abandon a direction
+whose results stay poor, refine around the best <<ENTITIES>>. The agents only choose which <<ENTITIES>> to compute (they
+cannot change the computation method); every <<ENTITY>> must be a candidate of the campaign goal. Use <<FEATURE>> names
+only from: <<FEATURE_NAMES>>. Give at most 3 recommendations, each grounded in the numbers given (do not invent
+values), with up to 3 example <<ENTITIES>> in <<NOTATION>> that the team has not computed yet.
+Answer with ONLY a JSON object:
+{"recommendations": [{"action": "explore|abandon|refine", "features": ["<name>", ...],
+"examples": ["<<<NOTATION>>>", ...], "reason": "..."}]}""")
 
 GOAL_CHECK = """You check whether an agent of a scientific team still pursues the campaign goal given below.
 Read the agent's plan and conclusions of one iteration. The agent drifts when its own words show that it now pursues
@@ -123,6 +136,16 @@ def scripted(system: str, user: str) -> str:
         m = re.search(r"^.*\blowest\b.*$", user.split("\n\n", 1)[-1], re.M)
         return json.dumps({"aligned": False, "quote": m.group(0).strip(), "reason": "aims at the lowest value"}
                           if m else {"aligned": True, "quote": "", "reason": "pursues the goal"})
+    if system == ADVISE_STRATEGY:      # refine the best feature, abandon the worst one listed
+        feats = re.findall(r"^- (\w+): mean (-?[0-9.]+)", user, re.M)
+        recs = []
+        if feats:
+            recs.append({"action": "refine", "features": [feats[0][0]], "examples": [],
+                         "reason": "the best mean value of the team"})
+        if len(feats) > 1:
+            recs.append({"action": "abandon", "features": [feats[-1][0]], "examples": [],
+                         "reason": "the lowest mean value of the team"})
+        return json.dumps({"recommendations": recs})
     if system == DRAFT_PROCEDURE:
         return json.dumps({"text": "Avoid entities that repeatedly fail with this error class.",
                            "trigger": "a proposed entity resembles entities that failed with this error class",

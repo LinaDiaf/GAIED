@@ -20,6 +20,7 @@ What a domain provides:
   provenance      computation  the Flowcept activity of a computation; entity_of(record)  the entity it used
   words           workflow, entity, entities, notation, feature: the nouns used in prompts and messages
   default_goal    the campaign goal of the case study, when PGMEM_GOAL is not set
+  candidates      candidate_issue(x)  why an entity is not a candidate of the campaign's goal (None: it is)
 """
 from __future__ import annotations
 
@@ -68,6 +69,10 @@ class Domain:
     def with_feature(self, f: str) -> str:
         """Words for the entities that have a feature, in messages to the agents."""
         return f"{self.entities} with the {self.feature} {f.replace('_', ' ')}"
+
+    def candidate_issue(self, x: str) -> str | None:
+        """Why an entity is not a candidate of the campaign's goal, or None (every entity is, by default)."""
+        return None
 
     # ------------------------------------------------------------------ measurement and failures
     def data_quality_issues(self, value, conditions: dict) -> list[str]:

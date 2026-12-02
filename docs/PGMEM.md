@@ -220,11 +220,29 @@ Four functions, in this priority:
 | | S2 episode + provenance | goal drift: the LLM reads the agent's plan and conclusions (from Flowcept) against the goal; kept only when the sentence it quotes is in the agent's text | diagnosis (hypothesis) referring to the LLM calls; guidance to the agent; the reminder assessed on the next iteration |
 | consolidate | judgments | promotion with k results (section 4); retraction | fact, procedure (LLM draft), retraction; every agent told of a withdrawal |
 | prescribe | all of the above | guidance only where an agent can act, each with a machine-checkable expectation | S5 |
+| advise | S2 episode | an agent has not improved its best result for `PGMEM_ADVICE_STAGNATION` iterations (3) | strategy advice to that agent (LLM, checked by code) |
+| | S1 value | every `PGMEM_ADVICE_EVERY` new reliable results (12), once the team has `PGMEM_ADVICE_MIN_RESULTS` (8) | strategy advice to every agent (LLM, checked by code) |
+
+**Strategy advice.** The other functions only correct; this one tries to improve the results. It is not run on every
+event, only when an agent stagnates or when enough new results have arrived. Code assembles the evidence from the
+analysis agent's indexes (the team's reliable values on candidates, their mean by feature with the failures, the
+features not tried yet, the best entities, the established knowledge, the agent's recent iterations, the advice
+already given) and the LLM (`ADVISE_STRATEGY`) recommends at most three changes: explore a new direction, abandon a
+direction whose results stay poor, refine around the best entities, with example entities. Code then keeps only what
+the numbers allow: a known action and features of the domain's vocabulary; example entities that are well-formed
+candidates not computed yet; a direction to abandon with at least two results below the team's mean; no direction to
+explore or refine that an established failure boundary rules out, or that has k results below the team's mean;
+refining needs results to refine. Every recommendation, kept or rejected with its reason, is written in a diagnosis
+(S3, problem type `strategy`); each kept one becomes guidance (S5, epistemic status hypothesis) whose message states
+the data it rests on. It is assessed on the next iteration it informs: applied when the agent proposed an entity with a
+recommended feature or a recommended entity (or none with an abandoned feature); effective when it broke the
+stagnation (a new best for that agent) or, for advice to the team, when the iteration's results were above the
+team's mean at the time of the advice.
 
 Scaling: each event costs O(1) Redis operations (counters and sets per feature and failure class, an index of the
 first reliable value per entity, sufficient statistics per feature, a bounded window of values, the latest plan and
-conclusions per agent, an inbox per agent); no rule scans a space. The LLM is used only to interpret (claim forms,
-explanations, procedure drafts, the goal check); its tasks go to a queue deduplicated by key and served only when no
+conclusions per agent, an inbox per agent); no rule scans a space (strategy advice reads the value index, but only when it is due). The LLM interprets (claim
+forms, explanations, procedure drafts, the goal check) and proposes strategy advice, which code checks; its tasks go to a queue deduplicated by key and served only when no
 event waits, so its cost grows with the number of distinct patterns, statements and episodes, never with the number of
 events, and a slow or unavailable LLM never delays a deterministic finding. A goal check waits up to two minutes for
 the provenance of its iteration, then is skipped (counted). Events are acknowledged once processed (Redis consumer
@@ -281,6 +299,13 @@ the analysis agent's interpretation prompts (explanations, procedures) and the a
 drift, section 7). The agents keep receiving their goal from GAIED's own prompt in every condition, so the memory
 conditions add no information about the task that `off` lacks.
 
+The goal also says what counts as a molecule (`domains/chemistry.py`, `CANDIDATE_RULE`): neutral, closed-shell
+molecules in one piece with at least `GOAL_MIN_HEAVY_ATOMS` (3) heavy atoms. Without it, the agents of the v4 series
+maximized the ionization energy with isolated atoms and very small species ([He] 34 eV, [Ne] 32 eV, H2O, CH4, HF).
+The rule is written in GAIED's `plan` and `update` prompts, enforced by GAIED's tool before any computation (a
+non-candidate is refused with the reason, in every condition, and is not computed; marked `[goal]`), part of the
+domain's `default_goal`, and applied by the evaluation's quality measures.
+
 ## 8. Redis keys
 
 Namespace `pgmem:{ns}` (one per experiment):
@@ -318,6 +343,10 @@ analyzer:...                                      the analysis agent's working s
   confirmed, and the agents cannot recompute an entity to confirm it (the lock and reuse return the stored value).
 - Assessments are judged once per item and agent, on the next episode it informs; "applied" is visible behaviour.
 - A drift neither written nor visible in the results is not detected; with the LLM off only the numeric rule runs.
+- Strategy advice is an LLM's hypothesis: the checks only reject advice the numbers contradict, they do not prove that
+  a kept recommendation is good; its effect is measured by its assessments and the `full_no_advice` ablation.
+- The candidate rule is a fixed chemical criterion (charge, unpaired electrons, fragments, heavy atoms); it does not
+  judge whether a molecule is stable or synthesizable.
 - Memories of earlier versions of `pgmem` are not converted: every experiment uses a new namespace.
 
 ## Configuration
@@ -329,7 +358,9 @@ analyzer:...                                      the analysis agent's working s
 | `PGMEM_DOMAIN` | unset (compose and evaluation: `domains.chemistry`) | the module of the domain (`pgmem/domain.py`) |
 | `PGMEM_GOAL` | the domain's `default_goal` | the campaign goal, written in the memory if it has none |
 | `PGMEM_PROMOTION_K` | `3` | independent results needed to promote a generalization to S4 |
-| `PGMEM_GUIDANCE`, `PGMEM_GATING`, `PGMEM_GOAL_CHECK` | `1` | components the evaluation's ablations switch off: the analysis agent's guidance (S5), reliability-gated retrieval, the goal check |
+| `PGMEM_GUIDANCE`, `PGMEM_GATING`, `PGMEM_GOAL_CHECK`, `PGMEM_ADVICE` | `1` | components the evaluation's ablations switch off: the analysis agent's guidance (S5), reliability-gated retrieval, the goal check, strategy advice |
+| `PGMEM_ADVICE_STAGNATION`, `PGMEM_ADVICE_EVERY`, `PGMEM_ADVICE_MIN_RESULTS` | `3`, `12`, `8` | strategy advice: iterations of an agent without a new best; new reliable results between two reviews of the team (0: none); results of the team before any advice |
+| `GOAL_MIN_HEAVY_ATOMS` | `3` | the smallest molecule the campaign counts as a candidate |
 | `NO_IMPROVEMENT_TOLERANCE` | `3` | GAIED's stop after that many iterations without improvement (`none`: off; the evaluation's setting) |
 | `PGMEM_EMBED_MODEL`, `OLLAMA_URL` | `nomic-embed-text`, `http://localhost:11434` | embedding model of the semantic channel |
 | `FLOWCEPT_SETTINGS_PATH` | | Flowcept settings; the analysis agent reads the provenance when they publish online |
@@ -367,6 +398,7 @@ python tests/test_generic_domain.py     # the core with a non-chemical domain an
 python tests/test_pgmem_agent_loop.py   # GAIED's real agents and LangGraph loop with the analysis agent
 python tests/test_pgmem_flowcept.py     # Flowcept's online channel, as the analysis agent receives it
 python tests/test_coverage.py           # the coverage scenarios end to end: agents, Flowcept online, analysis agent
+python tests/test_strategy.py           # the campaign's candidates and the strategy advice (LLM checked by code)
 ```
 
 References: [3] Mnemo (Cuadros et al., 2026); [4] CASCADE; [5] Magnolia; [7] Liu et al., lifelong materials agents;

@@ -39,7 +39,7 @@ EPISTEMIC_STATUS = ("observation", "hypothesis", "explanation")
 JUDGMENT_KINDS = ("diagnosis", "verdict", "assessment", "explanation", "retraction")
 FACT_KINDS = ("feature_effect", "group_statement", "failure_boundary")
 # the problem types the analysis agent tells apart in its diagnoses and guidance
-PROBLEM_TYPES = ("technical_failure", "data_quality", "workflow", "scientific_contradiction")
+PROBLEM_TYPES = ("technical_failure", "data_quality", "workflow", "scientific_contradiction", "strategy")
 ANALYST = "analysis-agent"
 CODE = "code"
 
