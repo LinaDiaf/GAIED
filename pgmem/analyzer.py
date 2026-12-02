@@ -827,7 +827,7 @@ class Analyzer:
     def _check_advice(self, r: dict, ev: dict, scope: str) -> tuple[dict | None, str]:
         """A recommendation is kept only if the numbers allow it: a known action, features of the domain's
         vocabulary, example entities that are well-formed candidates not computed yet; a direction to abandon must
-        have at least two results below the team's mean; a direction to explore or refine must not be ruled out by an
+        have k = PGMEM_PROMOTION_K results with a mean below the team's mean (the evidence a fact needs); a direction to explore or refine must not be ruled out by an
         established failure boundary or by k results below the team's mean, and refining needs results to refine."""
         action = str(r.get("action", "")).strip().lower()
         if action not in ADVICE_ACTIONS:
@@ -849,7 +849,7 @@ class Analyzer:
         for f in feats:
             m, n = ev["stats"].get(f, (None, 0))
             if action == "abandon":
-                if n < 2 or score(m) >= score(ev["mean"]):
+                if n < self.cfg.promotion_k or score(m) >= score(ev["mean"]):
                     return None, f"{f}: not shown to be poorer than the team's mean (n={n})"
             else:
                 if f in ev["boundaries"]:
@@ -878,9 +878,9 @@ class Analyzer:
                 "reason": reason, "message": message, "check": check}, ""
 
     def _advice_outcome(self, check: dict, keys: set, outcome: list[Node]) -> tuple:
-        """Applied: the agent's next decision followed the advice (no entity with an abandoned feature; at least one
-        with a recommended feature or one of the example entities). Effective: it broke the stagnation (a new best
-        for advice to one agent) or brought results above the team's mean at the time of the advice."""
+        """Applied: the agent's next decision followed the advice (no entity with an abandoned feature; at least half
+        of its entities with a recommended feature or among the example entities). Effective: it broke the stagnation
+        (a new best for advice to one agent) or brought results above the team's mean at the time of the advice."""
         if not keys:
             return None, None
         prefer, avoid = set(check.get("prefer_features") or []), set(check.get("avoid_features") or [])
@@ -888,7 +888,9 @@ class Analyzer:
         if avoid:
             applied = not any(fs & avoid for fs in feats)
         else:
-            applied = any(fs & prefer for fs in feats) or bool(set(check.get("prefer_keys") or []) & keys)
+            examples = set(check.get("prefer_keys") or [])
+            following = sum(1 for k in keys if DOMAIN.features(k) & prefer or k in examples)
+            applied = 2 * following >= len(keys)
         vals = [o.data["value"] for o in outcome if o.kind == "value" and flag_of(self.s, o) is None
                 and DOMAIN.candidate_issue(o.key) is None]
         if not applied or not vals:

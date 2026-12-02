@@ -121,10 +121,12 @@ repetitions these are small samples: differences are indications.
 | `pilot` | the configured model | 2 × (4 + 1) × 1 = 10 | check the scenarios with the real model |
 | `main` | the configured model | 2 × (4 + 1 ablation) × 10 = 100 | the paper's comparison and the ablations (`memory_only` was added after the first 80 runs: the same design, run on the next commit, whose only change is that condition) |
 | `autonomous` | the configured model | 1 × 4 × 8 = 32 | a long campaign with nothing injected, 16 iterations per agent in every condition: best value found, the agents' own waste, the analysis agent's alarms when nothing is wrong; after `main` |
+| `final_check` | the paper's model | `autonomous` × `full` × 1 | one campaign of the final design, to check the strategy advice with the paper's model before `final` |
+| `final` | the paper's model | 3 × 4 × 8 = 96 | the paper's final series in one session: `motif_failures` (off, basic, memory_only, full), `unconverged_results` (off, memory_only, full, full_no_gating), `autonomous` (off, memory_only, full_no_advice, full); every condition of a repetition runs one after the other |
 | `coverage_smoke` | scripted | 2 × `full` × 1 = 2 | check that the coverage scenarios run |
 | `coverage` | the configured model | 2 × `full` × 2 = 4 | the coverage experiment, after `main`, on the same commit |
 
-The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai` and the
+`final` and `final_check` run only with the paper's model (`evaluation.config.PAPER_MODEL`, served by Ollama): they stop at once otherwise, so that no run of another model is mixed into the paper's results. The model is the one of the environment: Ollama (`OLLAMA_URL`, `OLLAMA_MODEL`) or an API (`LLM_PROVIDER=openai` and the
 variables of `docker/.env`). Each run records its provider, model and embedding model.
 
 ## Running

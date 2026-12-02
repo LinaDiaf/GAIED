@@ -229,12 +229,12 @@ features not tried yet, the best entities, the established knowledge, the agent'
 already given) and the LLM (`ADVISE_STRATEGY`) recommends at most three changes: explore a new direction, abandon a
 direction whose results stay poor, refine around the best entities, with example entities. Code then keeps only what
 the numbers allow: a known action and features of the domain's vocabulary; example entities that are well-formed
-candidates not computed yet; a direction to abandon with at least two results below the team's mean; no direction to
+candidates not computed yet; a direction to abandon with k results whose mean is below the team's mean (the evidence a fact needs); no direction to
 explore or refine that an established failure boundary rules out, or that has k results below the team's mean;
 refining needs results to refine. Every recommendation, kept or rejected with its reason, is written in a diagnosis
 (S3, problem type `strategy`); each kept one becomes guidance (S5, epistemic status hypothesis) whose message states
-the data it rests on. It is assessed on the next iteration it informs: applied when the agent proposed an entity with a
-recommended feature or a recommended entity (or none with an abandoned feature); effective when it broke the
+the data it rests on. It is assessed on the next iteration it informs: applied when at least half of the entities the agent
+proposed have a recommended feature or are recommended entities (or none has an abandoned feature); effective when it broke the
 stagnation (a new best for that agent) or, for advice to the team, when the iteration's results were above the
 team's mean at the time of the advice. The same recommendation (same addressee, action and features) is never
 created twice: once every agent that received it has been assessed on it, it is delivered again as a reminder

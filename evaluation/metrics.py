@@ -163,6 +163,20 @@ def _candidate_quality(values: list, offsets: dict) -> dict:
             "top5_candidates_true": statistics.mean(top[:5]) if len(top) >= 5 else None}
 
 
+def _time_split(tasks: dict, comps: list) -> dict:
+    """Where the time of a campaign goes (provenance): the agents' LLM calls (summed over agents, which run in
+    parallel), their mean latency and prompt size, and the xTB computations."""
+    calls = [t for t in tasks.values() if t.get("subtype") == "llm_call"]
+    lat = [ms / 1000 for t in calls if (ms := as_float(as_dict(t.get("custom_metadata")).get("elapsed_ms")))]
+    prompts = [len(json.dumps(t.get("used") or {})) for t in calls]
+    xtb = [e - s for t in comps if (s := as_float(t.get("started_at"))) is not None
+           and (e := as_float(t.get("ended_at"))) is not None]
+    return {"agent_llm_seconds": round(sum(lat), 1) if lat else None,
+            "agent_llm_latency_s": round(statistics.mean(lat), 2) if lat else None,
+            "agent_prompt_chars": round(statistics.mean(prompts)) if prompts else None,
+            "xtb_seconds": round(sum(xtb), 1) if xtb else None}
+
+
 def run_metrics(run_dir: str) -> dict:
     meta = json.load(open(os.path.join(run_dir, "meta.json")))
     if meta.get("status") != "ok" or "ended_at" not in meta:   # interrupted or failed: counted, not measured
@@ -230,6 +244,7 @@ def run_metrics(run_dir: str) -> dict:
         "non_candidate_proposals": sum(1 for p in proposals if (k := entity_of(p)) and chem.parses(k)
                                        and chem.candidate_issue(k) is not None),
         "agent_llm_calls": sum(1 for t in tasks.values() if t.get("subtype") == "llm_call"),
+        **_time_split(tasks, comps),
         "faults_injected": len(faults), "computations_logged": len(computation_log),
     })
 
@@ -673,6 +688,9 @@ SUMMARY_COLUMNS = [
     ("proposals already known", "proposals_already_known"), ("best IE, true (secondary)", "best_value_true"),
     ("best candidate / top-5 candidates, true", ("best_candidate_true", "top5_candidates_true")),
     ("non-candidates proposed", "non_candidate_proposals"), ("duration (s)", "duration_s"), ("agent LLM calls", "agent_llm_calls"),
+    ("agent LLM time (s) / latency (s) / prompt (chars)", ("agent_llm_seconds", "agent_llm_latency_s",
+                                                           "agent_prompt_chars")),
+    ("xTB time (s)", "xtb_seconds"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("LLM task wait (s)", "analysis_task_wait_s"),
 ]
 MEMORY_COLUMNS = [

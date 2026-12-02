@@ -235,11 +235,22 @@ def main(argv: list[str] | None = None) -> int:
     cfg = SERIES[a.series]
     out_root = os.path.join(a.out, a.series)
     os.makedirs(out_root, exist_ok=True)
-    conditions = [c for c in cfg["conditions"] if not a.only or c in a.only]
     scenarios = [s for s in cfg["scenarios"] if not a.scenarios or s in a.scenarios]
-    runs = [(s, c, r) for r in range(1, cfg["repetitions"] + 1) for s in scenarios
-            for c in conditions + [x for x in (SCENARIOS[s].get("ablations", []) if cfg.get("ablations") else [])
-                                   if not a.only or x in a.only]]
+
+    def conditions(s: str) -> list[str]:
+        """The series' conditions for a scenario (a list for every scenario, or a list per scenario), with the
+        scenario's ablations when the series asks for them."""
+        base = cfg["conditions"][s] if isinstance(cfg["conditions"], dict) else cfg["conditions"]
+        extra = SCENARIOS[s].get("ablations", []) if cfg.get("ablations") else []
+        return [c for c in base + [x for x in extra if x not in base] if not a.only or c in a.only]
+
+    runs = [(s, c, r) for r in range(1, cfg["repetitions"] + 1) for s in scenarios for c in conditions(s)]
+    if cfg.get("model"):                     # a series of the paper: only with the paper's model, served by Ollama
+        provider = os.environ.get("LLM_PROVIDER", "ollama")
+        model = os.environ.get("LLM_MODEL") or os.environ.get("OLLAMA_MODEL")
+        if provider != "ollama" or model != cfg["model"]:
+            sys.exit(f"series {a.series} runs with {cfg['model']} served by Ollama, not {provider} / {model}: set "
+                     f"LLM_PROVIDER=ollama, OLLAMA_MODEL={cfg['model']} and LLM_MODEL={cfg['model']}")
     print(f"series {a.series}: {len(runs)} runs ({cfg['llm']} LLM)", flush=True)
     failed = 0
     for i, (s, c, r) in enumerate(runs, 1):

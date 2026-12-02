@@ -18,7 +18,7 @@ from pgmem.llm import ADVISE_STRATEGY, AnalysisLLM  # noqa: E402
 
 # reliable results of one agent: the trifluoromethyl molecules are the best, the nitriles the worst
 CF3_HIGH = [("CC(F)(F)F", 15.5), ("OCC(F)(F)F", 15.0)]
-NITRILE_LOW = [("CC#N", 10.0), ("CCC#N", 10.2)]
+NITRILE_LOW = [("CC#N", 10.0), ("CCC#N", 10.2), ("CCCC#N", 10.1)]    # k = 3 results: enough to abandon nitriles
 ALCOHOL_MID = [("CCO", 12.0), ("CCCO", 12.3)]
 
 
@@ -38,7 +38,7 @@ def stagnating(llm=None, **cfg_kw):
     cfg_kw = {"advice_stagnation": 2, "advice_min_results": 4, "advice_every": 0, "goal_check": False, **cfg_kw}
     cfg, s, an = setup(llm=llm, **cfg_kw)
     a1 = client(s, cfg, "CNC(N)=O#a1")
-    for batch in (CF3_HIGH, [NITRILE_LOW[0], ALCOHOL_MID[0]], [NITRILE_LOW[1], ALCOHOL_MID[1]]):
+    for batch in (CF3_HIGH, [NITRILE_LOW[0], ALCOHOL_MID[0]], [NITRILE_LOW[1], NITRILE_LOW[2], ALCOHOL_MID[1]]):
         a1.record_proposals([x for x, _ in batch])
         for x, v in batch:
             value(a1, x, v)
@@ -119,6 +119,22 @@ def test_advice_is_assessed_on_the_next_iteration():
     assert got and got[0]["applied"] is True and got[0]["effective"] is True
 
 
+
+def test_advice_followed_by_one_proposal_out_of_three_is_not_applied():
+    cfg, s, an, a1 = stagnating(llm=FixedAdvice([
+        {"action": "explore", "features": ["trifluoromethyl"], "examples": ["NCC(F)(F)F"], "reason": "best mean"}]))
+    a1.context("update", "next")
+    batch = [("NCC(F)(F)F", 16.0), ("CCCCCCO", 11.0), ("CCCCCCCO", 11.1)]      # one of three follows the advice
+    a1.record_proposals([x for x, _ in batch])
+    for x, v in batch:
+        value(a1, x, v)
+    conclude(a1)
+    drain(an)
+    g = strategy_guidance(s, a1.agent)[0]
+    got = [j.data for j in judgments(s, "assessment") if g.id in j.text]
+    assert got and got[0]["applied"] is False
+
+
 def _stagnate_again(s, an, a1, deliver: bool) -> None:
     """Two more iterations without a new best (after the advice was delivered, or not)."""
     if deliver:
@@ -162,7 +178,7 @@ def test_advice_not_yet_followed_is_neither_repeated_nor_reminded():
 def test_the_team_strategy_is_reviewed_every_n_new_results():
     cfg, s, an = setup(advice_every=3, advice_min_results=4, advice_stagnation=0, goal_check=False)
     a1 = client(s, cfg, "CNC(N)=O#a1")
-    for x, v in CF3_HIGH + NITRILE_LOW + ALCOHOL_MID:
+    for x, v in CF3_HIGH + NITRILE_LOW[:2] + ALCOHOL_MID:
         value(a1, x, v)
     drain(an)
     reviews = judgments(s, "strategy_review")
@@ -177,7 +193,7 @@ def test_no_advice_when_switched_off():
 
 def test_the_evaluation_has_an_ablation_without_advice():
     from evaluation.config import CONDITIONS, DESIGN, SCENARIOS
-    assert DESIGN == "pgmem-v4.3" and CONDITIONS["full_no_advice"]["env"]["PGMEM_ADVICE"] == "0"
+    assert DESIGN.startswith("pgmem-v4.3") and CONDITIONS["full_no_advice"]["env"]["PGMEM_ADVICE"] == "0"
     assert "full_no_advice" in SCENARIOS["autonomous"]["ablations"]
 
 

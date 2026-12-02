@@ -219,3 +219,13 @@ shown to the agents; in the first v4.3 run it flagged N#CC(F)(F)F (17.8 eV) and 
 correct lesson, against the strategy advice to refine around the best molecules. It also caught few real errors (2 of
 20 values shifted by -3 eV in the v4 series). Reliability now comes only from the conditions recorded with each result
 (the provenance); a value is no longer judged by its distance to the others.
+
+Final design (pgmem-v4.3-final). Strategy advice checked like the rest: a direction is abandoned only with k results
+whose mean is below the team's mean (it was two results: "abandon chlorine" was kept on a mean of 2 values in the first
+v4.3 run), and advice counts as applied only when at least half of the agent's next proposals follow it (one proposal
+with a common feature such as CF3 was enough: 38 of 38 applied). The `final` series runs the three scenarios in one
+session, every condition of a repetition one after the other (the `memory_only` runs of v4.2 came days later and their
+durations could not be compared), and only with the paper's model: the first v4.3 runs had used an API model because
+`docker/.env` set it. Metrics split the campaign time into the agents' LLM time (with latency and prompt size) and the
+xTB time, as the time of `full` was longer than that of `off` in v4.2 (465 vs 326 s: the agents' LLM calls took 13.5 s
+instead of 9.2 s, with prompts about 40 % longer, while xTB took about 20 s per campaign).

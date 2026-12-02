@@ -29,8 +29,9 @@ from __future__ import annotations
 from domains.chemistry import FEATURES
 
 SEEDS = "CNC(N)=O,CC1=C(O)N=C(O)N1"     # GAIED's default seeds: two agents exploring different regions
+PAPER_MODEL = "batiai/qwen3.6-35b:iq3"   # the local model of every series in the paper (Ollama)
 SWITCH_AFTER_ITERATIONS = 8           # iterations of all agents before the failing motif changes (half)
-DESIGN = "pgmem-v4.3"        # written in every run: runs of another design are never mixed into a series
+DESIGN = "pgmem-v4.3-final"  # written in every run: runs of another design are never mixed into a series
 
 # the failing motifs, chosen from the probe with the paper's model (evaluation.motif_frequency): the two most proposed
 # motifs that neither seed carries (amide and heteroaromatic nitrogen are the seeds' own motifs)
@@ -118,6 +119,17 @@ SERIES: dict[str, dict] = {
     # the autonomous campaign, after main
     "autonomous": {"llm": "model", "scenarios": list(CLEAN), "conditions": BASE, "ablations": True,
                    "repetitions": 8, "max_iterations": 16},
+    # the paper's final series: one session, every condition of a repetition run one after the other (paired runs
+    # under the same conditions of the machine); each scenario runs the conditions its question needs
+    "final": {"llm": "model", "repetitions": 8, "max_iterations": 8, "model": PAPER_MODEL,
+              "scenarios": ["motif_failures", "unconverged_results", "autonomous"],
+              "conditions": {"motif_failures": ["off", "basic", "memory_only", "full"],
+                             "unconverged_results": ["off", "memory_only", "full", "full_no_gating"],
+                             "autonomous": ["off", "memory_only", "full_no_advice", "full"]}},
+    # one autonomous campaign of the full system, to check the strategy advice with the paper's model before "final"
+    "final_check": {"llm": "model", "scenarios": ["autonomous"], "conditions": ["full"], "repetitions": 1,
+                    "model": PAPER_MODEL,
+                    "max_iterations": 16},
     # run after main, on the same commit
     "coverage": {"llm": "model", "scenarios": list(COVERAGE), "conditions": ["full"], "repetitions": 2,
                  "max_iterations": 4},
