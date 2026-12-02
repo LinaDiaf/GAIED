@@ -543,7 +543,8 @@ class Analyzer:
         keys = set(out["keys"])
         outcome = [o for o in out["observations"] if o.id not in out["reused_ids"]]     # its own computations
         for item_id in [e["target"] for e in self.g.outgoing(a.id, ["INFORMED_BY"])]:
-            if not self.s.r.sadd(self._k("assessed"), f"{item_id}|{a.author}"):
+            key = self._assessment_key(item_id, a.author)
+            if not self.s.r.sadd(self._k("assessed"), key):
                 continue
             item = self.s.get(item_id)
             if item is None:
@@ -553,18 +554,23 @@ class Analyzer:
             if not check:
                 continue                         # informational: nothing to judge
             if check.get("goal_drift"):
-                self.s.r.srem(self._k("assessed"), f"{item_id}|{a.author}")    # judged by the goal check
+                self.s.r.srem(self._k("assessed"), key)    # judged by the goal check
                 continue
             applied, effective = self._outcome(check, a, keys, outcome)
             if applied is None and effective is None:
                 continue
-            jid, _ = self._judge("assessment", "assessment", f"{item_id}|{a.author}",
+            jid, _ = self._judge("assessment", "assessment", key,
                                  f"{item.type} {item_id} for {a.author}: applied {applied}, effective {effective}",
                                  "observation", None, judges=[item_id], based_on=[a.id],
                                  data={"agent": a.author, "applied": applied, "effective": effective})
             self._stat("assessments")
             if effective is False:
                 self._no_longer_effective(item, a, jid)
+
+    def _assessment_key(self, item_id: str, agent: str) -> str:
+        """Guidance is assessed once per agent and delivery round (a reminder opens a new round)."""
+        rnd = self.s.guidance_round(item_id) if item_id.startswith("gd:") else 1
+        return f"{item_id}|{agent}" + (f"|r{rnd}" if rnd > 1 else "")
 
     def _outcome(self, check: dict, a: Node, keys: set, outcome: list[Node]) -> tuple:
         if check.get("advice"):
@@ -802,20 +808,49 @@ class Analyzer:
                 rejected.append({"recommendation": r, "why": why})
             elif len(kept) < ADVICE_MAX:
                 kept.append(rec)
+        # the same recommendation (same scope, action and features) is not created twice: the earlier guidance is
+        # delivered again once every agent that received it has had its chance to follow it (assessed in its round)
+        new, remind, waiting = [], [], []
+        for rec in kept:
+            ident = f"{scope}|{rec['action']}|{','.join(sorted(rec['features']))}"
+            gid = self.s.r.hget(self._k("advice_identity"), ident)
+            rec["identity"] = ident
+            if gid is None or self.s.get(gid) is None:
+                new.append(rec)
+            elif self._had_its_chance(gid, scope):
+                rec["reminded"] = gid
+                remind.append(rec)
+            else:
+                rec["waiting"] = gid
+                waiting.append(rec)
         self._stat("advice_proposed", len(recs))
         self._stat("advice_kept", len(kept))
         self._stat("advice_rejected", len(rejected))
+        self._stat("advice_reminded", len(remind))
         rule = "stagnation" if scope != "*" else "strategy_review"
         what = (f"{scope} has not improved its best result for {self.cfg.advice_stagnation} iterations"
                 if scope != "*" else f"review of the team's strategy after {ev['n']} reliable results")
-        jid, new = self._judge("diagnosis", rule, p["key"], f"{what}: {len(kept)} recommendation(s) kept, "
-                               f"{len(rejected)} rejected by the checks", "observation", "strategy",
-                               judges=[p["episode"]] if p.get("episode") else [], based_on=ev["based_on"],
-                               data={"recommendations": kept, "rejected": rejected})
-        if not new:
+        jid, created = self._judge("diagnosis", rule, p["key"], f"{what}: {len(kept)} recommendation(s) kept "
+                                   f"({len(new)} new, {len(remind)} given again, {len(waiting)} still waiting for "
+                                   f"their assessment), {len(rejected)} rejected by the checks", "observation",
+                                   "strategy", judges=([p["episode"]] if p.get("episode") else [])
+                                   + [r["reminded"] for r in remind], based_on=ev["based_on"],
+                                   data={"recommendations": kept, "rejected": rejected})
+        if not created:
             return
-        for rec in kept:
-            self._guide(rec["message"], "strategy", "hypothesis", [jid], scope, rec["check"])
+        for rec in new:
+            gid = self._guide(rec["message"], "strategy", "hypothesis", [jid], scope, rec["check"])
+            if gid:
+                self.s.r.hset(self._k("advice_identity"), rec["identity"], gid)
+        for rec in remind:
+            self.s.remind_guidance(rec["reminded"], scope)
+
+    def _had_its_chance(self, gid: str, scope: str) -> bool:
+        """Every agent that received the guidance has been assessed on it in its current round."""
+        got = self.s.deliveries(gid)
+        agents = [scope] if scope != "*" else list(got)
+        return bool(agents) and all(a in got and self.s.r.sismember(self._k("assessed"),
+                                                                    self._assessment_key(gid, a)) for a in agents)
 
     def _check_advice(self, r: dict, ev: dict, scope: str) -> tuple[dict | None, str]:
         """A recommendation is kept only if the numbers allow it: a known action, features of the domain's

@@ -78,6 +78,11 @@ def from_env(agent_name: str) -> "MemoryClient | None":
     return MemoryClient(store, cfg, agent_name)
 
 
+
+def _reminder(rnd: int) -> str:
+    """The lead of guidance delivered again: the problem it addresses is still there."""
+    return f"REMINDER (given {rnd} times, still relevant): " if rnd > 1 else ""
+
 class MemoryClient:
     def __init__(self, store: MemoryStore, cfg: Config, agent: str) -> None:
         self.s, self.cfg, self.agent = store, cfg, agent
@@ -294,7 +299,7 @@ class MemoryClient:
             gs = self.s.pending_guidance(self.agent)
             deliver += gs
             out.append(("Guidance from the analysis agent (S5)", gs,
-                        lambda g: f"{g.text} [{g.data['epistemic_status']}]"))
+                        lambda g: _reminder(self.s.guidance_round(g.id)) + f"{g.text} [{g.data['epistemic_status']}]"))
         if "S4p" in want:
             procs = self._procedures(q)
             deliver += [p for p, _ in procs]

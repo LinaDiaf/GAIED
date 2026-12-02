@@ -119,6 +119,46 @@ def test_advice_is_assessed_on_the_next_iteration():
     assert got and got[0]["applied"] is True and got[0]["effective"] is True
 
 
+def _stagnate_again(s, an, a1, deliver: bool) -> None:
+    """Two more iterations without a new best (after the advice was delivered, or not)."""
+    if deliver:
+        a1.context("update", "next")
+    for x, v in (("CCCCO", 11.0), ("CCCCCO", 11.1)):
+        a1.record_proposals([x])
+        value(a1, x, v)
+        conclude(a1)
+        drain(an)
+
+
+def test_the_same_advice_is_given_again_as_a_reminder_not_created_twice():
+    same = [{"action": "refine", "features": ["trifluoromethyl"], "reason": "best mean"}]
+    cfg, s, an, a1 = stagnating(llm=FixedAdvice(same))
+    _stagnate_again(s, an, a1, deliver=True)                  # delivered, assessed, then a second stagnation
+    gs = strategy_guidance(s, a1.agent)
+    assert len(gs) == 1 and s.guidance_round(gs[0].id) == 2     # one guidance, delivered a second time
+    assert len(judgments(s, "stagnation")) == 2
+    assert int(float(s.r.hget(an.stats_key, "advice_reminded"))) == 1
+    text = a1.context("update", "again")
+    assert "REMINDER (given 2 times, still relevant): Strategy advice (refine)" in text
+    assert "REMINDER" not in a1.context("update", "once more")   # read once, like new guidance
+    a1.record_proposals(["NCC(F)(F)F"])
+    value(a1, "NCC(F)(F)F", 16.0)
+    conclude(a1)
+    drain(an)
+    rounds = [j.data for j in judgments(s, "assessment") if gs[0].id in j.text]
+    assert len(rounds) == 2 and rounds[-1]["applied"] is True and rounds[-1]["effective"] is True
+
+
+def test_advice_not_yet_followed_is_neither_repeated_nor_reminded():
+    same = [{"action": "refine", "features": ["trifluoromethyl"], "reason": "best mean"}]
+    cfg, s, an, a1 = stagnating(llm=FixedAdvice(same))
+    _stagnate_again(s, an, a1, deliver=False)                 # never delivered: the agent had no chance yet
+    gs = strategy_guidance(s, a1.agent)
+    assert len(gs) == 1 and s.guidance_round(gs[0].id) == 1
+    second = judgments(s, "stagnation")
+    assert len(second) == 2 and second[-1].data["recommendations"][0]["waiting"] == gs[0].id
+
+
 def test_the_team_strategy_is_reviewed_every_n_new_results():
     cfg, s, an = setup(advice_every=3, advice_min_results=4, advice_stagnation=0, goal_check=False)
     a1 = client(s, cfg, "CNC(N)=O#a1")

@@ -256,7 +256,8 @@ def run_metrics(run_dir: str) -> dict:
     m["analysis_task_wait_s"] = round(st("task_wait_seconds") / n_tasks, 1) if n_tasks else None
     dur = (meta.get("campaign_ended_at") or meta["ended_at"]) - meta["started_at"]
     m["analysis_time_share"] = round(st("event_seconds") / dur, 3) if dur > 0 and x.stats else None
-    m.update({f"advice_{k}": int(st(f"advice_{k}")) for k in ("proposed", "kept", "rejected")} if x.stats else {})
+    m.update({f"advice_{k}": int(st(f"advice_{k}")) for k in ("proposed", "kept", "rejected", "reminded")}
+             if x.stats else {})
     if "provenance_records" in x.stats:   # absent: not measured (no provenance source)
         expected = {r["task_id"] for r in records if r.get("task_id") and is_relevant(r)}
         m["provenance_expected"] = len(expected)
@@ -661,7 +662,8 @@ MECHANISM_COLUMNS = [
     ("relevant nodes held back as unreliable", "gated_unreliable"), ("memory section size (chars)", "memory_section_chars"),
     ("analysis LLM calls", "analyzer_llm_calls"), ("analysis time share", "analysis_time_share"),
     ("LLM task wait (s)", "analysis_task_wait_s"),
-    ("strategy advice proposed / kept / rejected", ("advice_proposed", "advice_kept", "advice_rejected")),
+    ("strategy advice proposed / kept / rejected / given again", ("advice_proposed", "advice_kept",
+                                                                     "advice_rejected", "advice_reminded")),
 ]
 SUMMARY_COLUMNS = [
     ("runs ok", None), ("iterations", "iterations_completed"), ("computations", "computations"),

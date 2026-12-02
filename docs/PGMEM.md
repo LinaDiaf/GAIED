@@ -237,7 +237,10 @@ refining needs results to refine. Every recommendation, kept or rejected with it
 the data it rests on. It is assessed on the next iteration it informs: applied when the agent proposed an entity with a
 recommended feature or a recommended entity (or none with an abandoned feature); effective when it broke the
 stagnation (a new best for that agent) or, for advice to the team, when the iteration's results were above the
-team's mean at the time of the advice.
+team's mean at the time of the advice. The same recommendation (same addressee, action and features) is never
+created twice: once every agent that received it has been assessed on it, it is delivered again as a reminder
+("REMINDER (given n times, still relevant): ..."), in a new round assessed on its own; before that, it is left as
+it is (the agents have not had their chance to follow it yet).
 
 Scaling: each event costs O(1) Redis operations (counters and sets per feature and failure class, an index of the
 first reliable value per entity, sufficient statistics per feature, a bounded window of values, the latest plan and
@@ -313,7 +316,8 @@ Namespace `pgmem:{ns}` (one per experiment):
 ```
 {S}:n:{id}, {S}:idx, {S}:key:{key}, {S}:topic     nodes, index, exact keys and topic of each space S1..S5
 graph:edge:{id}, graph:out:{node}, graph:in:{node}, graph:edgekey, graph:edges, graph:entities
-S5:inbox:{agent|*}, S5:cursor:{agent}             guidance inboxes and what each agent has read
+S5:inbox:{agent|*}, S5:cursor:{agent}             guidance inboxes (dated by delivery) and what each agent has read
+S5:round                                          how many times each guidance was delivered again (reminders)
 delivered:{id}                                    deliveries of guidance, facts and procedures (agent -> time)
 lock:{entity}                                     per-entity lock
 goal, ops, emb                                    campaign goal; operational events (retrievals, waits); embeddings
@@ -341,7 +345,8 @@ analyzer:...                                      the analysis agent's working s
   domain's closed vocabulary.
 - An anomalous value is a hypothesis: a genuine extreme value is left out of verdicts and consolidation until
   confirmed, and the agents cannot recompute an entity to confirm it (the lock and reuse return the stored value).
-- Assessments are judged once per item and agent, on the next episode it informs; "applied" is visible behaviour.
+- Assessments are judged once per item, agent and delivery round, on the next episode it informs; "applied" is
+  visible behaviour.
 - A drift neither written nor visible in the results is not detected; with the LLM off only the numeric rule runs.
 - Strategy advice is an LLM's hypothesis: the checks only reject advice the numbers contradict, they do not prove that
   a kept recommendation is good; its effect is measured by its assessments and the `full_no_advice` ablation.

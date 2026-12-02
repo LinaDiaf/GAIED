@@ -192,8 +192,22 @@ class MemoryStore:
         self.r.zadd(self._k("S5", "inbox", g.data["target"]), {gid: g.created_at})
         return gid
 
+    def remind_guidance(self, gid: str, target: str) -> int:
+        """Deliver existing guidance again (a reminder): it goes back into the inbox, dated now, and its round goes up
+        by one; the guidance node itself is not changed. Returns the new round."""
+        pipe = self.r.pipeline()
+        pipe.zadd(self._k("S5", "inbox", target), {gid: now()})
+        pipe.hincrby(self._k("S5", "round"), gid, 1)
+        rnd = pipe.execute()[1]
+        return int(rnd) + 1                       # round 1 is the first delivery, never stored
+
+    def guidance_round(self, gid: str) -> int:
+        """1 for guidance delivered once; n for guidance delivered again n - 1 times."""
+        return int(self.r.hget(self._k("S5", "round"), gid) or 0) + 1
+
     def pending_guidance(self, agent: str) -> list[Node]:
-        """Guidance for this agent (or for all) created since it last read its inbox: O(log n) per read."""
+        """Guidance for this agent (or for all) put in its inbox since it last read it (created or reminded):
+        O(log n) per read."""
         cursor = float(self.r.get(self._k("S5", "cursor", agent)) or 0)
         ids = []
         for box in (agent, "*"):
@@ -208,8 +222,10 @@ class MemoryStore:
         for n in items:
             pipe.hsetnx(self._k("delivered", n.id), agent, t)
         gs = [n for n in items if n.type == "gd"]
-        if gs:
-            pipe.set(self._k("S5", "cursor", agent), max(g.created_at for g in gs))
+        if gs:              # the cursor follows the inbox dates, so that a reminder is read once, like new guidance
+            dates = [self.r.zscore(self._k("S5", "inbox", box), g.id) for g in gs for box in (agent, "*")]
+            cursor = float(self.r.get(self._k("S5", "cursor", agent)) or 0)
+            pipe.set(self._k("S5", "cursor", agent), max([cursor] + [d for d in dates if d is not None]))
         pipe.execute()
         if items:
             self.emit("delivered", {"agent": agent, "node": node, "items": [n.id for n in items]})

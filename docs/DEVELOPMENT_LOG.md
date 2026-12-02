@@ -205,3 +205,9 @@ failures), so it could not improve what the team finds (no quality difference be
 an agent stagnates, and periodically for the team, the LLM recommends to explore, abandon or refine a direction from
 evidence assembled by code; code keeps only what the numbers allow, and each recommendation is assessed. `full` now
 includes the advice; `full_no_advice` (the v4.2 `full`) is its ablation on the autonomous scenario.
+
+Strategy advice repeated. In the first single run with the advice (Gemini, autonomous, 16 iterations), the same
+recommendation came back up to five times as new guidance ("refine around ether, difluoromethylene and
+trifluoromethyl"), 38 deliveries in all. A recommendation with the same addressee, action and features is now given
+again as a reminder of the existing guidance once every agent that received it has been assessed on it, and left
+waiting before that; each delivery round is assessed on its own.
