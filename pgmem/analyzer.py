@@ -14,8 +14,8 @@ the provenance for two things the memory cannot see:
                 in its prompt by GAIED without any warning) is asked to reassess what it concluded from it
 
 Four functions, in this order of priority:
-  monitor       deterministic rules with O(1) state per event (indexes and counters in Redis, a bounded window of
-                recent values): data quality and anomalous values (S1); confirmed causes and recurring failures of a
+  monitor       deterministic rules with O(1) state per event (indexes and counters in Redis): data quality from the
+                conditions recorded with each result (S1); confirmed causes and recurring failures of a
                 class on entities that share a feature (S1); results moving away from the goal (S2); a statement
                 citing an unreliable result (S2); an unreliable result used in an agent's LLM answer (provenance)
   judge         verdicts on statements (the LLM gives the form, code decides: pgmem/verification.py), re-checked
@@ -71,10 +71,6 @@ ME = ANALYST
 TREND_ITERATIONS = 3      # results moving away from the goal: each of the last 3 iterations worse than the one before
 EARLY_WARNING = 2         # distinct failures of a class on a feature before the agents are warned (S3, S5)
 ANALYSIS_DEPTH = 3        # how far the impact analysis follows what rests on a node
-MAD_SCALE = 0.6745        # modified z-score: 0.6745 (x - median) / MAD (Iglewicz and Hoaglin, 1993)
-ANOMALY_Z = 3.5           # the usual threshold of the modified z-score
-ANOMALY_WINDOW = 200      # recent reliable values an anomaly is judged against
-ANOMALY_MIN = 8           # values needed before any value is called anomalous
 EXCERPT = 1500            # characters of a plan or of conclusions read against the goal
 INTENT_KEPT = 20          # last plans and conclusions of each agent kept for the goal checks
 INTENT_WAIT_S = 120       # how long a goal check waits for the provenance of the agent's LLM calls
@@ -267,37 +263,13 @@ class Analyzer:
                 for r in self.g.dependents(node, ANALYSIS_DEPTH)]
 
     # ================================================================== monitor: S1 values
-    def _window(self) -> list[float]:
-        return [float(x) for x in self.s.r.lrange(self._k("window"), 0, -1)]
-
-    def _anomaly(self, v: float) -> str | None:
-        """A value far from the recent reliable values (modified z-score on the median and the MAD)."""
-        w = self._window()
-        if len(w) < ANOMALY_MIN:
-            return None
-        med = statistics.median(w)
-        mad = statistics.median(abs(x - med) for x in w)
-        if mad == 0:
-            return None
-        z = MAD_SCALE * (v - med) / mad
-        if abs(z) < ANOMALY_Z:
-            return None
-        return (f"value {v:.4g} {DOMAIN.unit} is far from the {len(w)} recent reliable values (median {med:.4g}, "
-                f"modified z-score {z:.1f}); it needs confirmation").replace("  ", " ")
-
     def _on_value(self, o: Node) -> None:
         issues = DOMAIN.data_quality_issues(o.data.get("value"), o.data.get("conditions", {}))
         if issues:
             self._flag(o, "; ".join(issues), "unreliable_result", "observation")
             return
-        why = self._anomaly(float(o.data["value"]))
-        if why:
-            self._flag(o, why, "anomalous_value", "hypothesis")
-            return
         if not self.view.admit(o.key, float(o.data["value"]), o.id):
             return                                # not the first reliable value of this entity
-        self.s.r.lpush(self._k("window"), o.data["value"])
-        self.s.r.ltrim(self._k("window"), 0, ANOMALY_WINDOW - 1)
         for f in DOMAIN.features(o.key):
             self.s.r.sadd(self._k("ok", f), o.key)
         self._recheck(o.key, o.id)

@@ -211,3 +211,11 @@ recommendation came back up to five times as new guidance ("refine around ether,
 trifluoromethyl"), 38 deliveries in all. A recommendation with the same addressee, action and features is now given
 again as a reminder of the existing guidance once every agent that received it has been assessed on it, and left
 waiting before that; each delivery round is assessed on its own.
+
+Anomaly test removed. The modified z-score test (median and MAD of the last 200 reliable values, threshold 3.5) flagged
+the best genuine results: in a search for extreme values the best results are outliers by definition. In the
+autonomous series it flagged 3.5 results per campaign, including CF4, HF and water, which then left the best results
+shown to the agents; in the first v4.3 run it flagged N#CC(F)(F)F (17.8 eV) and asked its author to reassess a
+correct lesson, against the strategy advice to refine around the best molecules. It also caught few real errors (2 of
+20 values shifted by -3 eV in the v4 series). Reliability now comes only from the conditions recorded with each result
+(the provenance); a value is no longer judged by its distance to the others.

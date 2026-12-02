@@ -427,16 +427,15 @@ def test_an_unreliable_result_is_flagged_left_out_and_its_dependents_reassessed(
     assert v.data["verdict"] == "inconclusive" and "only unreliable" in v.data["reason"]
 
 
-def test_an_anomalous_value_is_flagged_against_the_recent_values():
+def test_an_extreme_value_with_reliable_conditions_is_not_flagged():
     cfg, s, an = setup()
     a1 = client(s, cfg, "a1")
     for i in range(10):
         value(a1, "C" * (i + 1) + "O", 10.0 + i / 20)
-    bad = value(a1, "OCCCCO", 2.0)
+    value(a1, "OCCCCO", 30.0)                       # far from the others, but nothing in its conditions
     drain(an)
-    flags = judgments(s, "anomalous_value")
-    assert [f.key for f in flags] == [bad] and flags[0].data["epistemic_status"] == "hypothesis"
-    assert verification.StoreView(s).value("OCCCCO") is None
+    assert not judgments(s, "unreliable_result") and not judgments(s, "anomalous_value")
+    assert verification.StoreView(s).value("OCCCCO")[0] == 30.0
 
 
 def test_impact_follows_what_rests_on_a_result_over_several_hops():

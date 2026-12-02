@@ -201,7 +201,7 @@ def task_of(n: Node) -> str | None:
 
 def flag_of(store: MemoryStore, obs: Node) -> str | None:
     """Why an observation is not reliable, if it is not: its own conditions (read by the domain), or a flag of the
-    analysis agent (a data-quality or anomaly judgment)."""
+    analysis agent (a data-quality judgment)."""
     if obs.kind == "value":
         issues = DOMAIN.data_quality_issues(obs.data.get("value"), obs.data.get("conditions", {}))
         if issues:

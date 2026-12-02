@@ -146,7 +146,7 @@ nodes about their features, 3 for nodes about other entities with those features
 (k = 60, no tuned weights). No channel depends on the domain.
 
 **Reliability-gated retrieval.** Relevance ranks, reliability gates. A candidate the judgment layer invalidated is not
-shown, whatever its relevance: an observation flagged as unreliable (its conditions or the anomaly test), a lesson
+shown, whatever its relevance: an observation flagged as unreliable (its recorded conditions), a lesson
 the results contradict or cannot support (a checked, inconclusive verdict), a withdrawn fact or procedure. Each
 exclusion is traceable to the judgment behind it, and to its observations and Flowcept tasks. LLMs are easily
 distracted by context they should not use (Shi et al., ICML 2023), so the judgments are not shown as warnings next to
@@ -209,7 +209,6 @@ Four functions, in this priority:
 | Function | Input | Rule (deterministic unless stated) | Output |
 |---|---|---|---|
 | monitor | S1 value | data quality from the domain (e.g. optimization not converged) | diagnosis; value left out; authors of claims resting on it asked to reassess |
-| | S1 value | anomalous value: modified z-score \|0.6745 (x - median) / MAD\| >= 3.5 against the last 200 reliable values (Iglewicz and Hoaglin), after 8 values | diagnosis (hypothesis); value left out until confirmed |
 | | S1 failure | cause confirmed by the domain's deterministic check (RDKit cannot read the SMILES) | explanation |
 | | S1 failure | 2 entities with a feature failed with the same class, more failures than successes | diagnosis; guidance to every agent (avoid the feature); explanation by the LLM |
 | | S2 episode | the agent's last 3 scored iterations each worse than the one before | diagnosis (moving away from the goal) |
@@ -343,8 +342,8 @@ analyzer:...                                      the analysis agent's working s
 - Verdicts cover four forms of statement and depend on the LLM's reading of a statement into one of them.
 - Consolidation covers two kinds of generalization (feature effects, failure boundaries); features come from the
   domain's closed vocabulary.
-- An anomalous value is a hypothesis: a genuine extreme value is left out of verdicts and consolidation until
-  confirmed, and the agents cannot recompute an entity to confirm it (the lock and reuse return the stored value).
+- Reliability comes only from the conditions recorded with a result: a wrong value whose provenance shows nothing
+  unusual is not detected (there is no test on the distance of a value to the others; see the development log).
 - Assessments are judged once per item, agent and delivery round, on the next episode it informs; "applied" is
   visible behaviour.
 - A drift neither written nor visible in the results is not detected; with the LLM off only the numeric rule runs.
