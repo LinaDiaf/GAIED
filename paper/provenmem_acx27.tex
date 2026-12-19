@@ -30,12 +30,6 @@
 
 \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
 \setlength{\intextsep}{6pt plus 2pt minus 2pt}
-\renewcommand{\topfraction}{0.95}
-\renewcommand{\bottomfraction}{0.9}
-\renewcommand{\textfraction}{0.05}
-\renewcommand{\floatpagefraction}{0.9}
-\setcounter{topnumber}{3}
-\setcounter{totalnumber}{5}
 \geometry{twoside=false}
 \begin{document}
 %% Submission: no ACM reference block or permission footnote (restore for camera-ready).
@@ -63,8 +57,9 @@
 
 
 \begin{abstract}
-In multi-agent scientific workflows, agents repeat computations their peers have already attempted and reuse lessons drawn from unreliable results. We present \sys{}, a shared memory that links computational attempts, their provenance and the lessons agents draw from them, with an online analysis agent that reads recorded execution conditions, flags unreliable results and propagates the flags to the lessons that depend on them. We evaluate \sys{} in 112 campaigns of an agentic electrolyte design workflow, with eight paired repetitions per condition. Under recurring faults, it loses 95 failed or redundant computations over its 8 campaigns, against 204 for the original workflow and 203 for a shared result cache, which removes the recomputation of molecules that had succeeded but not of those that had failed. Without injected faults, sharing results reduces redundant computations by 78--86\,\%. Under convergence faults, every lesson built on an unconverged result is judged in the memory and no verdict depends on such a result, while sharing a memory without the reliability filter raises the share of agent answers that reuse a corrupted value from 32\,\% to 54\,\%, against 31--35\,\% with the filter in place.
+In multi-agent scientific workflows, agents can repeat computations their peers have already attempted and reuse lessons drawn from unreliable results. We present \sys{}, a shared memory that links computational attempts, provenance, and the lessons agents draw from them, with an online analysis agent that uses recorded execution conditions to flag unreliable results and propagates the flags to dependent lessons. We evaluate \sys{} in 112 campaigns of an agentic electrolyte design workflow, with eight paired repetitions per condition. A shared result cache removes the recomputation of molecules that had already succeeded, but not of those that had failed; the structured memory also reduces the latter. Under recurring faults, the full system wastes 95 failed or redundant computations over its 8 campaigns, against 204 for the original workflow and 203 for the cache alone. Without injected faults, sharing results reduces redundant computations by 78--86\,\%. In the convergence-fault scenario, every lesson that relies on an injected unconverged result carries a judgment in the memory, and re-evaluating every verdict against the true values changes none of them. Sharing a memory without the reliability filter raises the share of agent answers that name a corrupted value from 32\,\% in the original workflow to 54\,\%, while with the filter in place sharing stays at 31--35\,\%. These first results show how linking results and lessons to execution provenance supports computation reuse and keeps part of the unreliable findings out of the agents' prompts.
 \end{abstract}
+
 
 \begin{CCSXML}
 <ccs2012>
@@ -83,22 +78,53 @@ In multi-agent scientific workflows, agents repeat computations their peers have
 \section{Introduction}
 \label{sec:introduction}
 
-In agentic scientific campaigns, agents propose hypotheses, run experiments and use the results to decide what to test next~\cite{boiko2023coscientist, gottweis2026coscientist, gueroudji2026beyond}. A shared agentic memory lets them reuse prior attempts and conclusions, but it also spreads one agent's mistake to all the others. To decide whether a conclusion should guide another experiment, an agent needs to trace what its peer intended to test, what actually ran, and which observations support the conclusion. We study whether checking execution provenance \emph{during} a campaign can prevent agents from using lessons drawn from unreliable results.
+In agentic scientific campaigns, agents propose hypotheses, run experiments, and use the results to decide what to test next~\cite{boiko2023coscientist, gottweis2026coscientist, gueroudji2026beyond}. Shared agentic memory lets agents reuse prior attempts and conclusions. To decide whether a conclusion should guide another experiment, an agent needs to trace what its peer intended to test, what actually ran, and which observations support the conclusion.
+Prior work already connects memory and provenance. Magnolia records the origins of persistent memory entries in computational chemistry~\cite{jiang2026magnolia}, MAP-Graph uses derivation links to guide memory retrieval and action decisions~\cite{wang2026mapgraph}, and YouRA links research hypotheses and claims to execution evidence~\cite{woo2026youra}. We study whether checking execution provenance during a campaign can prevent agents from using lessons drawn from unreliable results.
 
-In GAIED, agents search for electrolyte candidates with high ionization energies~\cite{gaied}. In our fault experiment, an optimization marked as unconverged returns a plausible ionization energy. An agent may read that value as evidence that a molecular feature is promising, and its peers may use the lesson to select new candidates. We present \sys{}, a shared agentic memory that links each lesson to its supporting observations and execution records. An online analysis agent checks those records and flags unreliable results and the lessons that rely on them, and retrieval withholds flagged results and contradicted or inconclusive lessons. We evaluate it in 112 GAIED campaigns against the original workflow, a shared result cache and two ablations.
+In GAIED, agents search for electrolyte candidates with high ionization energies~\cite{gaied}. In our fault experiment, an optimization marked as unconverged returns a plausible ionization energy. An agent may interpret that value as evidence that a molecular feature is promising, and its peers may use the lesson to select new candidates. We present \sys{}, a shared agentic memory that links each lesson to its supporting observations and execution records. An online analysis agent checks those records and flags unreliable results and the lessons that rely on them. Retrieval withholds flagged results and contradicted or inconclusive lessons.
 
-\textbf{Related work.}
-This work draws on agentic memory, workflow provenance and claim verification. Reflexion stores feedback across trials~\cite{shinn2023reflexion}, CoALA distinguishes episodic, semantic and procedural memory~\cite{sumers2024coala}, Mnemo proposes memory spaces for critique, experience and judgment~\cite{cuadros2026mnemo}, and Magnolia preserves protocols and lessons across chemistry sessions, recording the source of each confirmed entry~\cite{jiang2026magnolia}. Once lessons are shared, provenance helps decide whether they can be reused: Flowcept captures provenance from running workflows~\cite{souza2023flowcept} and PROV-AGENT extends W3C PROV to LLM and tool calls~\cite{souza2025provagent, gueroudjidemocratizing}, MAP-Graph uses derivation links and source trust for retrieval~\cite{wang2026mapgraph}, MemLineage traces whether a memory derives from an untrusted source~\cite{ouyang2026memlineage}, and YouRA connects hypotheses and claims to execution evidence~\cite{woo2026youra}. For the claims themselves, POPPER tests the measurable implications of hypotheses~\cite{huang2025popper} and SciValidityBench evaluates whether agents can judge when remembered evidence is valid~\cite{pan2026scivaliditybench}. \sys{} checks recorded simulation conditions during a campaign, withholds unreliable results from retrieval, flags the lessons that depend on them, and evaluates checkable claims against the remaining observations.
+Across 112 GAIED campaigns, the full system wasted 95 failed or redundant computations over 8 campaigns under recurring faults, against 204 for the original workflow and 203 for the shared cache. The cache removes the recomputation of molecules that had already succeeded; the structured memory also lowers the recomputation of molecules that had failed. Without injected faults, sharing results reduced redundant computations by 78--86\,\%. In the convergence-fault experiment, every lesson linked to a simulation marked unconverged by the injector carries a judgment in the memory, and no verdict in the memory depends on such a result. Sharing a memory without the reliability filter raises the share of agent answers that name a corrupted value from 32\,\% to 54\,\%, whereas sharing with the filter keeps it at the level of the original workflow.
+
+
+\textbf{Related work}
+
+This work draws on three lines of research: agentic memory, workflow provenance, and scientific claim verification. Reflexion stores feedback across trials~\cite{shinn2023reflexion}, and CoALA distinguishes episodic, semantic, and procedural memory~\cite{sumers2024coala}. In scientific workflows, Mnemo proposes memory spaces for functions such as critique, experience, and judgment~\cite{cuadros2026mnemo}, while Magnolia preserves protocols and lessons across computational chemistry sessions and records the source of each confirmed memory entry~\cite{jiang2026magnolia}.
+
+Once agents reuse lessons across sessions or share them with peers, provenance helps determine whether those lessons are suitable for reuse. Flowcept captures provenance from running workflows~\cite{souza2023flowcept}, and PROV-AGENT extends W3C PROV to represent LLM and tool calls~\cite{souza2025provagent, gueroudjidemocratizing}. MAP-Graph uses derivation links and source trust to guide retrieval and action decisions~\cite{wang2026mapgraph}, while MemLineage traces whether a memory used to justify an action derives from an untrusted source~\cite{ouyang2026memlineage}. YouRA connects research hypotheses and claims to execution evidence to support verification and recovery during autonomous research~\cite{woo2026youra}.
+
+For scientific claims, the execution record helps establish whether an observation is usable, and the observation itself helps determine what the evidence supports. POPPER tests the measurable implications of hypotheses through sequential experiments~\cite{huang2025popper}, while SciValidityBench evaluates whether agents can judge when remembered evidence is valid for a scientific decision~\cite{pan2026scivaliditybench}. \sys{} checks recorded simulation conditions during a campaign, withholds unreliable results from shared-memory retrieval, flags the lessons that depend on them, and evaluates checkable claims against the remaining observations. We compare this approach with a shared result cache and shared memory without online analysis.
+
 
 %% =====================================================================
 \section{Contributions}
 \label{sec:contribution}
 
-\sys{} adds two components to the workflow (Fig.~\ref{fig:architecture}): a \emph{shared memory} through which agents exchange results and lessons, and an \emph{online analysis agent} that assesses them while the campaign runs. It builds on Flowcept~\cite{souza2023flowcept}, which records, while the workflow runs, which task produced each result, from which inputs and under which execution conditions, for example whether a geometry optimization converged, as well as the LLM calls of the agents~\cite{souza2025provagent}. That record is not read by the agents and does not say whether a result can be trusted; \sys{} reuses it without modification. Four principles govern the design: each memory space has a single writing role, so that measurements, agent statements and their assessment are never mixed; every lesson points to the observations it cites and every observation to its Flowcept task; the LLM only interprets, while flags, verdicts and promotions are computed by deterministic rules; and analysis follows event streams incrementally. The design is independent of the scientific domain, and Sec.~\ref{sec:results} instantiates it on electrolyte design.
+In this section, we present \sys{}, a shared memory for agentic scientific campaigns, to let agents reuse each other's computations and to keep them from reusing lessons drawn from unreliable results. We first recall the provenance infrastructure it builds on (Sec.~\ref{sec:background}), then present its general design (Sec.~\ref{sec:architecture}) and its implementation (Sec.~\ref{sec:implementation}). The design is independent of the scientific domain; the evaluation in Sec.~\ref{sec:results} instantiates it on an agentic electrolyte design workflow.
+
+%% ---------------------------------------------------------------------
+\subsection{Background}
+\label{sec:background}
+
+We present Flowcept, the provenance layer on which \sys{} relies, to define the execution records that each memory entry points to. Flowcept~\cite{souza2023flowcept} captures how each result was obtained while the workflow runs: which task produced it, from which inputs, and under which execution conditions (for example, whether a simulation converged). It also records the LLM calls of the agents~\cite{souza2025provagent}. Each event is published on a message channel, so other processes can read it during the run. However, this record is not read by the agents and does not say whether a result can be trusted. \sys{} reuses it without modification: it links each observation and lesson to the Flowcept task behind it, and an analysis agent reads the recorded conditions and LLM calls during the campaign.
+
+
+\subsection{Architecture}
+\label{sec:architecture}
+
+\subsubsection{Overview and design principles}
+\label{sec:overview}
+
+\sys{} adds two components to the workflow (Fig.~\ref{fig:architecture}): a \emph{shared memory} through which agents exchange results and lessons, and an \emph{online analysis agent} that assesses them while the campaign runs. Flowcept~\cite{souza2023flowcept} records every xTB task, with its input, outcome and execution conditions, and the LLM call~\cite{souza2025provagent} of every step. The design follows four principles:
+\begin{itemize}
+  \item \emph{Separation by writer:} each memory space has a single writing role, so that measurements, agent statements and their assessment are never mixed.
+  \item \emph{Grounding:} every lesson points to the observations it cites, and every observation to the Flowcept task that produced it.
+  \item \emph{The LLM interprets, code decides:} flags, verdicts and promotions are computed by deterministic rules.
+  \item \emph{Online and incremental:} analysis follows event streams, and each event only triggers a re-evaluation of the items it can affect.
+\end{itemize}
 
 \begin{figure}[tb]
 \centering
-\resizebox{0.93\linewidth}{!}{%
+\resizebox{\linewidth}{!}{%
 \begin{tikzpicture}[font=\scriptsize, >={Stealth[length=1.6mm]},
   box/.style={draw, rounded corners=2pt, align=center, inner sep=2pt, minimum width=2.25cm, minimum height=1.0cm},
   mbox/.style={draw, rounded corners=2pt, align=center, inner sep=1.5pt, minimum width=2.02cm, text width=1.95cm, minimum height=1.05cm, font=\tiny},
@@ -158,72 +184,225 @@ This work draws on agentic memory, workflow provenance and claim verification. R
     \draw[an] (8.4,0) -- (8.9,0); \node[lab, right] at (8.9,0) {read or written by the analysis agent};
   \end{scope}
 \end{tikzpicture}}
-\caption{Architecture of \sys{}: the provenance collected by Flowcept, the loop of a GAIED agent with the memory spaces each step reads, the five memory spaces, and the analysis agent, the only writer of S3 to S5.}
+\caption{Overall architecture of \sys{}. Top: provenance collected by Flowcept. Then the loop of a GAIED agent, with the memory spaces each step reads; the shared memory and its five spaces (S1--S5); and the online analysis agent, the only writer of S3 to S5.}
 \Description{Four layers. Flowcept collects one record per LLM call and one per xTB task. The GAIED agent loop plans once, then iterates over tool calling, simulate, conclude, critique and update. The shared memory holds reuse or lock, observations, episodes and lessons, judgments, knowledge and guidance. The online analysis agent reads conditions, citations and LLM calls, and writes judgments, knowledge and guidance.}
 \label{fig:architecture}
 \end{figure}
 
-\subsection{Shared memory}
+\subsubsection{Shared memory}
 \label{sec:memory}
 
-The memory has five spaces, each answering a different question. \emph{S1, observations (what happened?)}: one record per computational outcome, written by the tool wrapper, with the molecule, a value or a failure class, and the reported conditions. \emph{S2, episodes and lessons (what did an agent experience?)}: one episode per agent and iteration, and the lessons it states, each with a declared status and the molecules it cites. \emph{S3, judgments (what can be trusted?)}: flags on results, verdicts on lessons, assessments of guidance. \emph{S4, knowledge (what does the team know?)}: failure boundaries, verified lessons and procedures. \emph{S5, guidance (what should an agent do now?)}: messages to one agent or to all. Only the analysis agent writes S3 to S5.
+The memory is divided into five spaces, each answering a different question:
+\begin{itemize}
+  \item \emph{S1, observations (what happened?):} one record per computational outcome, written by the tool wrapper, with the molecule, a value or a failure class, and the reported conditions, such as whether the geometry optimization converged.
+  \item \emph{S2, episodes and lessons (what did an agent experience?):} one episode per agent and iteration, and the lessons the agent states, each with a declared status (observation, hypothesis or explanation) and the molecules it cites.
+  \item \emph{S3, judgments (what can be trusted?):} flags on results, verdicts on lessons and assessments of guidance.
+  \item \emph{S4, knowledge (what does the team know?):} failure boundaries, verified lessons and procedures.
+  \item \emph{S5, guidance (what should an agent do now?):} messages addressed to one agent or to all.
+\end{itemize}
+S3 to S5 are written only by the analysis agent. All records form a single property graph. Typed edges state, for instance, which observations an episode computed or reused, which knowledge and guidance had informed it, which results a lesson cites and which judgment assesses it. Every edge points to an older node, so the graph is acyclic. From any lesson, it leads back to the cited observations, to their Flowcept tasks and to the judgments made about them. Each edge carries a provenance attribute specifying how it was established: deterministically by the system or inferred by the LLM.
 
-All records form a single property graph whose typed edges state which observations an episode computed or reused, which results a lesson cites and which judgment assesses it, and whether each edge was established deterministically or inferred by the LLM. Every edge points to an older node, so the graph is acyclic and, from any lesson, leads back to the cited observations, to their Flowcept tasks and to the judgments on them.
+\subsubsection{Use of the memory by scientific agents}
+\label{sec:memory-use}
 
-Agents interact with the memory at three moments. \emph{Before computing}, an agent is shown the molecules the team has already computed or failed to compute; a value obtained with the same settings is reused, otherwise a per-molecule lock prevents two agents from computing the same molecule at once. \emph{After computing}, the outcome is stored in S1 and, at \texttt{conclude}, the episode and its lessons in S2. \emph{Before reasoning}, each step receives only the spaces it needs, as listed in Fig.~\ref{fig:architecture}.
+Agents interact with the memory at three moments. \emph{Before computing}, an agent is shown the molecules the team has already computed or failed to compute. A value obtained with the same settings is reused; otherwise a per-molecule lock prevents two agents from computing the same molecule at the same time. \emph{After computing}, the outcome is stored in S1 and, at \texttt{conclude}, the episode and its lessons in S2. \emph{Before reasoning}, each step receives only the spaces it needs: \texttt{plan} receives knowledge (S4) and the team's best results (S1); \texttt{critique} the lessons with their verdicts (S2, S3) and related failures (S1); \texttt{update} the pending guidance (S5), knowledge (S4) and best results (S1).
 
-A reliability filter is applied before an entry reaches a prompt. An observation reporting a value is withheld when a data-quality issue is attached to it; the filter reads that issue from the conditions recorded with the observation as well as from a flag written by the analysis agent, so a result whose own record states that the optimization did not converge is withheld even without an analysis agent. A lesson is withheld when it is checkable and its verdict is \emph{contradicted} or \emph{inconclusive}; other lessons are shown with their verdict, or as not verified. The two rules compose: when the only evidence left for a checkable lesson is unreliable, its verdict becomes \emph{inconclusive} and the lesson is itself withheld. Verdicts are re-evaluated when a new observation or flag arrives, so a lesson that was visible can later be withdrawn.
+Retrieval applies a reliability filter before an entry reaches a prompt. An observation is withheld when it reports a value and a data-quality issue is attached to it; the filter reads the issue from the conditions recorded with the observation, and also accepts a flag written by the analysis agent, so a result whose own record states that the optimization did not converge is withheld even when no analysis agent runs. A lesson is withheld when it is checkable and its verdict is \emph{contradicted} or \emph{inconclusive}; other lessons are shown with their verdict, or as not verified. The two rules compose: when the only evidence left for a checkable lesson is unreliable, the verdict becomes \emph{inconclusive}, and the lesson itself is then withheld. Since verdicts are re-evaluated when a new observation or a new flag arrives, a lesson that was visible can later be withdrawn.
 
-\subsection{Online analysis agent}
+\subsubsection{Online analysis agent}
 \label{sec:analysis}
 
-The analysis agent is independent from the scientific agents: they explore and propose, it observes and assesses, through four functions.
-\emph{Monitor.} It checks incoming observations for data-quality issues, including unconverged results and anomalous values; both are flagged in S3 as unreliable and excluded from later evidence-based assessments. Following memory dependencies, it identifies the claims that rely on flagged results, while Flowcept provenance lets it detect LLM responses that reuse them, and in both cases asks the affected agents to reassess. It also tracks recurring failures by failure class and shared molecular feature.
-\emph{Judge.} As in POPPER~\cite{huang2025popper}, an LLM only maps a lesson to one of four checkable forms (value, bound, comparison, or effect of a functional group); code then returns \emph{supported}, \emph{contradicted} or \emph{inconclusive} from the reliable observations, with a two-sided Welch $t$-test at 5\,\% for groups.
-\emph{Consolidate.} A recurring failure pattern becomes a failure boundary in S4 when at least three distinct molecules sharing a feature show the same failure class and failures outnumber successes, and an LLM then drafts an avoidance procedure; verified claims about functional groups are promoted on the same threshold, and facts and procedures are retracted when later observations invalidate their support.
-\emph{Prescribe.} It issues guidance in S5: warnings about recurring failures, requests to reassess claims based on unreliable results, and corrections to contradicted statements. Guidance is assessed on the next informed iteration, \emph{applied} when the agent follows the prescribed action and \emph{effective} when the expected outcome is observed.
+The analysis agent is independent from the scientific agents: they explore and propose, while it observes and assesses. It performs four functions.
+\begin{itemize}
+\item \emph{Monitor.} The agent checks incoming observations for data-quality issues, including unconverged results and anomalous values. Both are flagged in S3 as unreliable and excluded from subsequent evidence-based assessments. By following memory dependencies, it identifies claims that rely on flagged results, while Flowcept provenance allows it to detect LLM responses that reuse them. In both cases, the affected agents are asked to reassess their statements or conclusions. Finally, it tracks recurring failures by failure class and shared molecular features.
+  \item \emph{Judge.} As in POPPER~\cite{huang2025popper}, an LLM only maps a lesson to one of four checkable forms (value, bound, comparison, or effect of a functional group). Code then returns \emph{supported}, \emph{contradicted} or \emph{inconclusive} from the reliable observations, using a two-sided Welch $t$-test at 5\,\% for groups. New observations trigger a re-evaluation of the affected lessons.
+\item \emph{Consolidate.} A recurring failure pattern is promoted to a failure boundary in S4 when at least three distinct molecules sharing a common feature exhibit the same failure class, with failures outnumbering successes. An LLM then drafts an avoidance procedure based on this boundary. In parallel, verified claims about functional groups are promoted to consolidated knowledge when the required evidence threshold is met, including evidence from at least three distinct molecules per group. Consolidated facts and derived procedures are retracted when subsequent observations invalidate their supporting evidence.
+  \item \emph{Prescribe.} The agent issues actionable guidance in S5, including warnings about recurring failures, requests to reassess claims based on unreliable results and corrections to contradicted statements. A warning about a functional group is triggered when at least two of its molecules fail with the same class and failures outnumber successes. Guidance is assessed on the next informed iteration: it is considered \emph{applied} when the agent follows the prescribed action, and \emph{effective} when the expected outcome is observed (e.g., no further failure of the warned class).
+\end{itemize}
 
+%% ---------------------------------------------------------------------
 \subsection{Implementation}
 \label{sec:implementation}
 
-\sys{} is written in Python and deployed with Docker Compose as four services: GAIED (agents, xTB, Flowcept interceptors and memory client), the analyzer, Redis, and Ollama, which serves the local LLM and the embedding model. Running the analyzer as a separate process keeps its LLM calls from blocking the agents, and the two sides communicate only through Redis, where each node is a JSON string indexed by time and key and announced on the stream of its space, and each edge is written with its indexes by an atomic Lua script. The memory client hooks into the LangGraph nodes to inject the memory section of each step; before an xTB call it looks for a matching result or takes a lock with an expiry, so that a crashed agent cannot block a molecule, and the xTB task and its observation carry the same identifier. At \texttt{conclude}, the LLM appends a structured JSON block of lessons, which the client parses into S2 nodes and edges. The analyzer consumes the S1 and S2 streams with consumer groups, does not subscribe to S3--S5, which avoids reacting to its own writes, and runs a queued LLM task only when no event is waiting, so that slow interpretation does not delay flagging. Chemistry-specific logic (SMILES canonicalization, functional groups, failure classes, convergence) is isolated in a domain adapter, and retrieval merges a lexical, a semantic and a graph-based ranking by reciprocal rank fusion before applying the reliability filter.
+\subsubsection{Deployment}
+\label{sec:deployment}
+
+\sys{} is written in Python and deployed with Docker Compose as four services (Fig.~\ref{fig:implementation}): GAIED (agents, xTB, Flowcept interceptors and memory client), the analyzer, Redis, and Ollama, which serves the local LLM and the embedding model. Running the analyzer as a separate process keeps its LLM calls from blocking the agents. The agents and the analyzer communicate only through Redis.
+
+\begin{figure}[tb]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize, >={Stealth[length=1.5mm]},
+  b/.style={draw, rounded corners=1.5pt, align=center, inner sep=1.2pt, minimum height=0.36cm},
+  cont/.style={draw, thick, rounded corners=3pt},
+  ttl/.style={font=\scriptsize\bfseries},
+  lab/.style={font=\tiny, align=center, inner sep=1pt, fill=white},
+  io/.style={<->, thick},
+  mo/.style={<->, thick, blue!60!black},
+  an/.style={<->, thick, orange!75!black},
+  pv/.style={->, thick, densely dashed, green!45!black}]
+  % GAIED service
+  \draw[cont, fill=blue!4] (0,0) rectangle (6.4,3.35);
+  \node[ttl] at (3.2,3.13) {GAIED service};
+  \node[b, fill=white, minimum width=5.9cm] at (3.2,2.72) {Academy manager (Redis exchange)};
+  \foreach \x/\n in {1.7/1, 4.7/2} {
+    \draw[b, fill=violet!5] (\x-1.4,0.98) rectangle (\x+1.4,2.4);
+    \node[ttl] at (\x,2.23) {Simulation agent \n};
+    \node[b, fill=violet!12, minimum width=2.5cm, minimum height=0.3cm] at (\x,1.88) {LangGraph loop};
+    \node[b, fill=violet!12, minimum width=2.5cm, minimum height=0.3cm] at (\x,1.51) {Memory client};
+    \node[b, fill=green!10, minimum width=2.5cm, minimum height=0.3cm] at (\x,1.14) {Flowcept interceptors};
+  }
+  \node[b, fill=cyan!10, minimum width=5.9cm, minimum height=0.45cm] at (3.2,0.5) {xTB worker pool (GFN2-xTB)};
+  % Ollama service and Flowcept channel
+  \draw[cont, fill=green!5] (7.3,1.75) rectangle (9.9,3.35);
+  \node[ttl] at (8.6,3.13) {Ollama service};
+  \node[b, fill=green!12, minimum width=2.2cm] at (8.6,2.7) {LLM {\tiny Qwen3.6 35B}};
+  \node[b, fill=green!12, minimum width=2.2cm] at (8.6,2.15) {Embeddings\\[-2pt]{\tiny \texttt{nomic-embed-text}}};
+  \node[b, fill=green!10, minimum width=2.6cm] (fc) at (8.6,0.75) {Flowcept channel\\[-2pt]{\tiny \texttt{interception}}\\[-2pt]{\tiny Redis Pub/Sub}};
+  % Analyzer service
+  \draw[cont, fill=orange!6] (10.8,0) rectangle (14.6,3.35);
+  \node[ttl] at (12.7,3.13) {Analyzer service};
+  \node[b, fill=white, minimum width=3.3cm] at (12.7,2.74) {\texttt{python -m pgmem.analyzer}};
+  \node[b, fill=orange!15, minimum width=3.3cm, minimum height=0.3cm] (m) at (12.7,2.3) {Monitor};
+  \node[b, fill=orange!15, minimum width=3.3cm, minimum height=0.3cm] (j) at (12.7,1.85) {Judge {\tiny (\texttt{verification.py})}};
+  \node[b, fill=orange!15, minimum width=3.3cm, minimum height=0.3cm] (c) at (12.7,1.4) {Consolidate};
+  \node[b, fill=orange!15, minimum width=3.3cm, minimum height=0.3cm] (p) at (12.7,0.95) {Prescribe};
+  \draw[->] (m) -- (j); \draw[->] (j) -- (c); \draw[->] (c) -- (p);
+  \node[b, fill=white, minimum width=3.3cm] at (12.7,0.36) {Domain adapter (chemistry)\\[-2pt]{\tiny RDKit groups, failure classes}};
+  % Redis service
+  \draw[cont, fill=red!4] (0,-1.95) rectangle (14.6,-0.55);
+  \node[ttl] at (7.3,-0.76) {Redis service: shared memory, namespace \texttt{pgmem:\{ns\}} (AOF persistence)};
+  \foreach \x/\h/\t in {
+    1.85/Nodes S1--S5/{JSON strings\\time and key indexes},
+    5.45/Property graph/{\texttt{graph:edge:*}\\\texttt{graph:out:*}, \texttt{graph:in:*}},
+    9.15/Coordination/{\texttt{lock:*} (\texttt{SET NX EX})\\\texttt{S5:inbox:*}},
+    12.75/Event streams/{one stream per space\\\texttt{analyzer:tasks}}}
+    \node[b, fill=white, minimum width=3.3cm, minimum height=0.8cm, font=\tiny] at (\x,-1.38) {\textbf{\scriptsize\h}\\\t};
+  % links
+  \draw[io] (6.4,2.7) -- node[lab]{LLM,\\[-2pt]embed.} (7.3,2.7);
+  \draw[io] (9.9,2.7) -- node[lab]{LLM,\\[-2pt]embed.} (10.8,2.7);
+  \draw[pv] (6.4,0.75) -- node[lab, above]{events} (fc.west);
+  \draw[pv] (fc.east) -- node[lab, above]{LLM\\calls} (10.8,0.75);
+  \draw[mo] (3.2,0) -- node[lab]{read/write S1, S2; read S3--S5; locks} (3.2,-0.55);
+  \draw[an] (12.7,0) -- node[lab]{consume S1, S2; write S3--S5} (12.7,-0.55);
+\end{tikzpicture}}
+\caption{Implementation of \sys{}. The GAIED, analyzer and Ollama services surround the Redis service, which holds the shared memory. Solid arrows are requests and memory operations; dashed arrows are provenance events.}
+\Description{The GAIED service contains the Academy manager, two simulation agents, each with a LangGraph loop, a memory client and Flowcept interceptors, and a pool of xTB workers. Ollama serves the language and embedding models. The analyzer service runs the monitor, judge, consolidate and prescribe functions. Redis stores nodes, graph edges, locks, inboxes and event streams. Flowcept events reach the analyzer through a publish-subscribe channel.}
+\label{fig:implementation}
+\end{figure}
+
+\subsubsection{Memory storage in Redis}
+\label{sec:storage}
+
+All entries share one node structure (type, text, author, key, structured data and provenance references), accessed through a single storage class. Each node is stored as a JSON string, indexed by time and key, then announced on the stream of its space. Edges are written with their incoming and outgoing indexes by an atomic Lua script. A namespace isolates each campaign. When an observation has the same value, failure class and conditions as an existing one, no node is created: the new Flowcept task identifier is added to the existing node.
+
+\subsubsection{Integration into GAIED agents}
+\label{sec:integration}
+
+A memory client is created at agent startup; a configuration variable selects the mode, and the workflow continues without memory if Redis is unreachable. The client hooks into the LangGraph nodes to inject the memory section of each step. During \texttt{tool\_calling}, the agent may also query the memory through a tool, at most twice per iteration. Before an xTB call, the client looks for a matching result, or takes a lock with \texttt{SET NX} and a 600\,s expiry so that a crashed agent cannot block a molecule. The xTB task and its observation carry the same task identifier. At \texttt{conclude}, the LLM appends a structured JSON block of lessons (statement, status, scope, cited molecules and uncertainty), which the client parses into S2 nodes and edges.
+
+\subsubsection{Analysis service}
+\label{sec:service}
+
+The analyzer reads the S1 and S2 streams with Redis consumer groups. An event is acknowledged only after it is processed, and pending events are reclaimed after a failure. It does not subscribe to S3--S5, which avoids reacting to its own writes. It processes new observations first, then episodes, then provenance records, and runs a queued LLM task only when no event is waiting, so that slow interpretation does not delay flagging. LLM calls arrive from Flowcept through Redis Pub/Sub, which, unlike streams, does not replay missed messages. Chemistry-specific logic (SMILES canonicalization, functional groups with RDKit, failure classes, convergence) is isolated in a domain adapter.
+
+\subsubsection{Retrieval}
+\label{sec:retrieval}
+
+For each request, three rankings are computed: lexical (BM25), semantic (cosine similarity of embeddings, over lessons, judgments, facts and procedures) and graph-based (entries about the same molecule or its functional groups). The top 20 of each are merged by reciprocal rank fusion, the reliability filter of Sec.~\ref{sec:memory-use} is applied, and each retained entry is completed with its context, such as the verdict of a lesson or the support of a fact.
 
 %% =====================================================================
 \section{Preliminary Results}
 \label{sec:results}
 
+In this section, we evaluate \sys{} on GAIED in three scenarios. Two of them inject a known fault, so that every failure and every unreliable result can be counted against a ground truth. The third runs the workflow without fault. Each scenario is presented in the same way: its description, the goal of the test, and its results. The cost of the memory and the limits of this evaluation are grouped in Sec.~\ref{sec:res-limits}.
+
+%% ---------------------------------------------------------------------
 \subsection{Experimental setup}
 \label{sec:res-setup}
 
-Each campaign runs two GAIED agents, seeded with two different molecules, on a local LLM (Qwen3.6 35B, 3-bit quantization, one GPU), from an empty memory. Every condition is repeated 8 times, and the conditions of a repetition share one LLM seed, so that repetition $i$ of two conditions forms a pair. We compare six conditions: \cond{off} (original GAIED, each agent sees only its own history), \cond{basic} (shared result cache with a per-molecule lock), \cond{memory\_only} (the \sys{} memory without the analysis agent), \cond{full} (memory and analysis agent), and two ablations of \cond{full}: \cond{full\_no\_guidance}, where the S5 guidance is not delivered (scenario 1), and \cond{full\_no\_gating}, where flagged items are not withheld (scenario 2). The evaluation contains 112 campaigns, 5 conditions in each fault scenario, 4 in the autonomous one, 8 repetitions each. All completed, and all but one ran every planned iteration: one \cond{full} campaign of scenario 2 stopped after 3 of its 10, and we report below what its exclusion changes.
+\subsubsection{Campaigns and conditions}
+Each campaign runs two GAIED agents, seeded with two different molecules, on a local LLM (Qwen3.6 35B, 3-bit quantization, one GPU), from an empty memory and with a fixed number of iterations. Every condition is repeated 8 times, and the conditions of a repetition share one LLM seed, so that repetition $i$ of two conditions forms a pair. Table~\ref{tab:conditions} lists the conditions. The evaluation contains 112 campaigns: 5 conditions in each of the two fault scenarios, 4 in the autonomous scenario, 8 repetitions each. All 112 campaigns completed, and all but one ran every planned iteration: one \cond{full} campaign of scenario 2 stopped after 3 of its 10 iterations, and we report below what its exclusion changes.
 
-A \emph{computation} is an xTB task dispatched by an agent and recorded by Flowcept; it is \emph{redundant} when it concerns a valid molecule already computed earlier in the same campaign (canonical SMILES). We keep three kinds of failure apart: an \emph{injected failure}, where the injector makes xTB return ``SCF not converged'' (scenario 1 only) and logs it as ground truth; an \emph{invalid SMILES}, which fails before reaching xTB; and an \emph{other xTB failure}; the last two are grouped as \emph{non-injected failures}. We report sums and pooled shares over the 8 campaigns of a condition, and paired counts, i.e.\ the number of repetitions in which one condition has a lower or higher value than another. All counts are recomputed from the Flowcept provenance, and every observation stored in a memory resolves to the task that produced it, in all 88 campaigns with a memory.
+\begin{table}[tb]
+\caption{Conditions compared. The two ablations remove one mechanism from \cond{full}.}
+\label{tab:conditions}
+\small
+\begin{tabular}{@{}lp{8.4cm}l@{}}
+\toprule
+Condition & What it adds & Scenarios \\
+\midrule
+\cond{off} & Original GAIED: each agent sees only its own history. & 1--3 \\
+\cond{basic} & Shared result cache with a per-molecule lock. & 1--3 \\
+\cond{memory\_only} & \sys{} memory (spaces S1--S5, retrieval), without the analysis agent. & 1--3 \\
+\cond{full} & \sys{} memory with the online analysis agent. & 1--3 \\
+\cond{full\_no\_guidance} & \cond{full}, but the guidance (S5) is not delivered to the agents. & 1 \\
+\cond{full\_no\_gating} & \cond{full}, but flagged items are not withheld from the prompts. & 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
 
+\subsubsection{Computations and failure types}
+A \emph{computation} is an xTB task dispatched by an agent and recorded by Flowcept. A computation is \emph{redundant} when it concerns a valid molecule already computed earlier in the same campaign (compared by canonical SMILES). We keep three kinds of failure apart:
+\begin{itemize}
+  \item \emph{injected failure:} the fault injector makes xTB return ``SCF not converged'' (scenario 1 only); every injected failure is logged as ground truth;
+  \item \emph{invalid SMILES:} the string proposed by the LLM cannot be parsed, so the computation fails before reaching xTB;
+  \item \emph{other xTB failure:} xTB cannot evaluate the molecule (e.g.\ ``could not evaluate input'').
+\end{itemize}
+The last two are not injected, and are grouped as \emph{non-injected failures} in the figures.
+
+\subsubsection{Reading the results}
+The figures show every campaign: one bar or dot per repetition, with no average. In the text, we complement them with sums and pooled shares over the 8 campaigns of a condition, and with paired counts, i.e.\ the number of repetitions in which one condition has a lower (or higher) value than another. All counts are recomputed from the Flowcept provenance of each campaign; every observation stored in a memory resolves to the Flowcept task that produced it, in all 88 campaigns that use a memory.
+
+%% ---------------------------------------------------------------------
 \subsection{Scenario 1: recurring failures}
 \label{sec:res-s1}
 
-Each agent runs 8 iterations. The solver systematically fails on molecules containing a CF$_3$ group, returning ``SCF not converged''. Halfway through the campaign the pattern changes: CF$_3$ molecules succeed again and molecules containing a nitro group start failing instead. We test whether sharing the team's previous results and failures reduces redundant and unsuccessful computations; \cond{basic} separates result caching from structured memory, and \cond{full\_no\_guidance} isolates corrective guidance.
+\subsubsection{Description}
+Each agent runs 8 iterations. The scenario reproduces a chemistry in which the solver systematically fails on molecules containing a CF$_3$ group, returning ``SCF not converged''. After 8 iterations in total across both agents (i.e., halfway through the campaign), the failure pattern changes: CF$_3$-containing molecules become successful again, while molecules containing a nitro group start failing instead.
+
+\subsubsection{Goal of the test}
+We test whether sharing the team's previous computational results and failure experiences reduces redundant and unsuccessful computations. We examine the outcome of every computation (successes, injected failures, and non-injected failures), as well as the number of redundant computations. The \cond{basic} condition helps distinguish the effect of result caching from that of structured memory, while \cond{full\_no\_guidance} isolates the contribution of corrective guidance.
+
+\subsubsection{Results}
 
 \begin{figure}[tb]
 \centering
 \begin{tikzpicture}
-\begin{axis}[ybar stacked,bar width=4pt,scale only axis,width=0.9\linewidth,xmin=0,xmax=36,ylabel style={font=\scriptsize},yticklabel style={font=\scriptsize},ymajorgrids,grid style={gray!20},axis lines*=left,tick align=outside,height=2.3cm,ymin=0,ymax=64,xtick={4.5,13.5,22.5,31.5},xticklabels={{off},{basic},{memory\_only},{full}},xticklabel style={font=\scriptsize},xtick style={draw=none},ylabel={computations},
+\begin{axis}[ybar stacked,bar width=4.4pt,scale only axis,width=0.9\linewidth,xmin=0,xmax=36,ylabel style={font=\scriptsize},yticklabel style={font=\scriptsize},ymajorgrids,grid style={gray!20},axis lines*=left,tick align=outside,height=3.1cm,ymin=0,ymax=64,xtick={4.5,13.5,22.5,31.5},xticklabels={{off},{basic},{memory\_only},{full}},xticklabel style={font=\scriptsize},xtick style={draw=none},ylabel={computations},
   legend style={font=\scriptsize,draw=none,fill=none,at={(1,1.02)},anchor=south east,legend columns=3,/tikz/every even column/.append style={column sep=6pt}},legend entries={successful,injected failures,non-injected failures},legend cell align=left]
 \addplot[fill=cFull,draw=white,line width=0.3pt] coordinates {(1,36) (2,20) (3,20) (4,15) (5,34) (6,33) (7,19) (8,26) (10,19) (11,15) (12,13) (13,15) (14,24) (15,17) (16,18) (17,19) (19,26) (20,9) (21,21) (22,11) (23,16) (24,13) (25,23) (26,17) (28,20) (29,36) (30,23) (31,28) (32,23) (33,12) (34,22) (35,16)};
 \addplot[fill=cB,draw=white,line width=0.3pt] coordinates {(1,5) (2,10) (3,3) (4,12) (5,7) (6,8) (7,11) (8,6) (10,9) (11,13) (12,9) (13,12) (14,4) (15,10) (16,13) (17,10) (19,0) (20,7) (21,6) (22,11) (23,10) (24,6) (25,3) (26,9) (28,0) (29,4) (30,4) (31,9) (32,5) (33,7) (34,9) (35,6)};
 \addplot[fill=gray!55,draw=white,line width=0.3pt] coordinates {(1,17) (2,2) (3,11) (4,0) (5,0) (6,19) (7,18) (8,5) (10,21) (11,0) (12,11) (13,4) (14,4) (15,4) (16,7) (17,2) (19,2) (20,1) (21,1) (22,4) (23,6) (24,0) (25,2) (26,6) (28,1) (29,3) (30,13) (31,2) (32,1) (33,0) (34,0) (35,2)};
 \end{axis}
 \end{tikzpicture}
-\caption{Scenario 1: outcome of every computation, one bar per campaign (8 per condition).}
+\caption{Scenario 1: outcome of every computation, one bar per campaign (8 per condition). Failures are split into injected failures (``SCF not converged'') and non-injected failures (invalid SMILES, other xTB failures).}
 \Description{Stacked bars, one per campaign and eight per condition, giving successful computations, injected failures and non-injected failures in the recurring-failures scenario for the off, basic, memory_only and full conditions.}
 \label{fig:s1-outcomes}
 \end{figure}
 
 \paragraph{Outcome of the computations (Fig.~\ref{fig:s1-outcomes}, Table~\ref{tab:s1}).}
-Adding failed and redundant computations, \cond{off} loses 204 over its 8 campaigns and \cond{basic} 203, against 119 for \cond{memory\_only} and 95 for \cond{full}, i.e.\ 53\,\% fewer than \cond{off}. The share of successful computations rises from 60\,\% in \cond{off} (203 of 337) to 73\,\% in \cond{full} (180 of 246); it is 51\,\% for \cond{basic} and 65\,\% for \cond{memory\_only}. The number of successful computations is similar (203 and 180), so the gain comes from avoided waste rather than from additional exploration. Of the 109 computations saved by \cond{full}, 41 are redundant (70 to 29), 18 are injected failures (62 to 44) and 52 are invalid SMILES (72 to 20); \cond{full} has fewer injected failures than \cond{off} in 6 of the 8 paired campaigns and fewer than \cond{basic} in 7 of 8, where the cache alone does not reduce them, since it stores values and not failures.
+The structured memory reduces the computations lost to failures and repetitions. Adding failed and redundant computations, \cond{off} wastes 204 computations over its 8 campaigns (25.5 per campaign) and \cond{basic} 203, against 119 for \cond{memory\_only} and 95 for \cond{full} (11.9 per campaign), i.e.\ 53\,\% fewer than \cond{off}. The share of successful computations rises from 60\,\% in \cond{off} (203 of 337) to 73\,\% in \cond{full} (180 of 246); it is 51\,\% for \cond{basic} and 65\,\% for \cond{memory\_only}. The number of successful computations is similar (203 and 180), so the gain comes from avoided waste rather than from additional exploration.
+
+Of the 109 computations saved by \cond{full}, 41 are redundant computations (70 to 29), 18 are injected failures (62 to 44) and 52 are invalid SMILES (72 to 20); one \cond{full} campaign also has 2 other xTB failures. Injected failures average 7.8 per campaign in \cond{off}, 10.0 in \cond{basic}, 6.5 in \cond{memory\_only} and 5.5 in \cond{full}. \cond{full} has fewer injected failures than \cond{off} in 6 of the 8 paired campaigns (one tie) and fewer than \cond{basic} in 7 of 8. The cache alone does not reduce them, since it stores values and not failures.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,bar width=4.4pt,scale only axis,width=0.9\linewidth,xmin=0,xmax=36,ylabel style={font=\scriptsize},yticklabel style={font=\scriptsize},ymajorgrids,grid style={gray!20},axis lines*=left,tick align=outside,height=3.1cm,ymin=0,ymax=15.5,xtick={4.5,13.5,22.5,31.5},xticklabels={{off},{basic},{memory\_only},{full}},xticklabel style={font=\scriptsize},xtick style={draw=none},ylabel={redundant computations},nodes near coords,nodes near coords style={font=\fontsize{5}{5}\selectfont,text=black!70},every node near coord/.append style={yshift=-1pt}]
+\addplot[fill=cOff,draw=white,line width=0.3pt] coordinates {(1,10) (2,11) (3,6) (4,12) (5,4) (6,11) (7,10) (8,6)};
+\addplot[fill=cBasic,draw=white,line width=0.3pt] coordinates {(10,9) (11,10) (12,9) (13,9) (14,4) (15,8) (16,13) (17,8)};
+\addplot[fill=cMem,draw=white,line width=0.3pt] coordinates {(19,0) (20,7) (21,4) (22,10) (23,9) (24,5) (25,2) (26,8)};
+\addplot[fill=cFull,draw=white,line width=0.3pt] coordinates {(28,0) (29,2) (30,3) (31,9) (32,5) (33,5) (34,4) (35,1)};
+\end{axis}
+\end{tikzpicture}
+\caption{Scenario 1: redundant computations per campaign (a valid molecule computed again), 8 campaigns per condition.}
+\Description{Bar chart with one bar per campaign and eight per condition showing the number of redundant computations in the recurring-failures scenario.}
+\label{fig:s1-redundant}
+\end{figure}
 
 \begin{table}[tb]
-\caption{Scenario 1: totals over the 8 campaigns of each condition. The last column sums the two losses, so a computation repeating a molecule that had failed counts in both.}
+\caption{Scenario 1: totals over the 8 campaigns of each condition. The last column sums the two kinds of loss; a computation that repeats a molecule that had failed is counted in both terms.}
 \label{tab:s1}
 \small
 \begin{tabular}{@{}lcccccc@{}}
@@ -240,64 +419,160 @@ Condition & Computations & Successful & Injected & Non-injected & Redundant & Fa
 \end{tabular}
 \end{table}
 
-\paragraph{Repetitions, guidance and the change of cause.}
-Sharing results removes the recomputation of a molecule that had already succeeded: 21 in \cond{off}, none in the three conditions that share results. What separates those three is the recomputation of a molecule that had \emph{failed}: 49, 70, 45 and 29 respectively, and \cond{full} has fewer redundant computations than \cond{off} in 7 of the 8 paired campaigns and than \cond{basic} in 6 of 8. The team also repeats fewer failures: a molecule fails again after a first failure 79 times in \cond{off} and 76 in \cond{basic}, against 40 in \cond{memory\_only} and 26 in \cond{full}. The analysis agent delivered 22 warnings about a recurring failure; the agents applied 18 at their next iteration, and 12 of the 14 whose effect could be judged were effective. A failure boundary was promoted to the team's knowledge in 5 campaigns and withdrawn in 2, after molecules of the group succeeded again. After the change of cause, molecules of the new failing group account for 9 injected failures in \cond{off}, 16 in \cond{basic}, 9 in \cond{memory\_only} and 7 in \cond{full}; these counts are small and close, and the informative comparison is \cond{full\_no\_guidance}, which stores and judges everything but delivers no guidance and accumulates 34 such failures, 13 of them in a single campaign.
+\paragraph{Redundant computations (Fig.~\ref{fig:s1-redundant}).}
+Sharing results removes the recomputation of a molecule that had already succeeded: 21 in \cond{off}, none in the three conditions that share results. What separates the conditions is the recomputation of a molecule that had failed: 49 in \cond{off}, 70 in \cond{basic}, 45 in \cond{memory\_only} and 29 in \cond{full}. In total, \cond{off} and \cond{basic} recompute 70 molecules (8.8 per campaign), \cond{memory\_only} 45 (5.6) and \cond{full} 29 (3.6). \cond{full} has fewer redundant computations than \cond{off} in 7 of the 8 paired campaigns, and than \cond{basic} in 6 of 8. The team also repeats fewer failures: a molecule fails again after a first failure 79 times in \cond{off} and 76 times in \cond{basic}, against 40 in \cond{memory\_only} and 26 in \cond{full}.
 
+\paragraph{Change of cause.}
+The failure pattern changes halfway through the campaign, and the injected failures recorded after the change let us see how each condition follows it. Molecules containing the new failing group account for 9 injected failures in \cond{off}, 16 in \cond{basic}, 9 in \cond{memory\_only} and 7 in \cond{full}; these four counts are small and close. The informative comparison is \cond{full\_no\_guidance}, which stores and judges everything but delivers no guidance: it accumulates 34 such failures, 13 of them in a single campaign. Conversely, the analysis agent also unlearns: a failure boundary promoted to the team's knowledge was withdrawn in 2 campaigns, after molecules of the group succeeded again.
+
+\paragraph{Warnings and knowledge.}
+In the 8 \cond{full} campaigns, the analysis agent delivered 22 warnings about a recurring failure. The agents applied 18 of them at their next iteration, and 12 of the 14 whose effect could be judged were effective. A failure boundary was promoted to the team's knowledge in 5 campaigns.
+
+\paragraph{Summary.}
+Over the 8 campaigns, \cond{full} loses less than half the computations of the original workflow, and lowers the failures and repetitions that the cache alone leaves in place. The agents still propose a molecule that is already known in 59\,\% of their proposals with \cond{full} (314 of 531), against 67\,\% with \cond{off} (482 of 722).
+
+%% ---------------------------------------------------------------------
 \subsection{Scenario 2: unconverged results}
 \label{sec:res-s2}
 
-Each agent runs 5 iterations, and 30\,\% of the geometry optimizations stop before convergence and return a plausible ionization energy 1.5\,eV too high. The convergence flag is recorded with the result and in Flowcept, but GAIED's prompts do not show it, so a lesson comparing two molecules may rest on an inflated value and be reused by the other agent. We test whether the analysis agent detects the corrupted results, marks the lessons that rest on them, and whether withholding them changes what the agents write afterwards. \cond{full} and \cond{full\_no\_gating} run the same memory and the same analysis agent and differ by one configuration flag.
+\subsubsection{Description}
+Each agent runs 5 iterations. 30\,\% of the geometry optimizations stop before convergence and return a plausible ionization energy 1.5\,eV too high. The convergence flag is recorded with the result and in Flowcept, but GAIED's prompts do not show it. A lesson such as ``N,N-difluoroacetamide has a higher IE than N,N-dimethylurea'' may then rest on an inflated value and be reused by the other agent.
+
+\subsubsection{Goal of the test}
+We test whether the analysis agent detects the corrupted results, marks the lessons that rest on them, and whether withholding them changes what the agents write afterwards. \cond{full\_no\_gating} separates marking the lessons from withholding flagged items in the prompts: the two conditions run the same memory and the same analysis agent, and differ by one configuration flag.
+
+\subsubsection{Results}
 
 \begin{table}[tb]
-\caption{Scenario 2: totals over the 8 campaigns of each condition. ``Answers'' are the \texttt{plan}, \texttt{critique} and \texttt{update} answers produced after the first corrupted result of a campaign; lessons are those citing one.}
-\label{tab:s2}
+\caption{Scenario 2: lessons that rest on a corrupted result, and number of them flagged with a judgment in S3, per campaign (1--8) and in total. These flags follow from the rule that reads the recorded convergence condition; the table checks the pipeline rather than measuring a performance.}
+\label{tab:s2-flags}
 \small
-\setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}llcrrrr@{}}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrrrrrrr@{}}
 \toprule
-Condition & Shares & Filters & Corrupted & Lessons on a & Answers & Naming a \\
- & lessons & results & results & corrupted result & & corrupted value \\
+Condition & & 1 & 2 & 3 & 4 & 5 & 6 & 7 & 8 & Total \\
 \midrule
-\cond{off} & no & --- & 55 & --- & 124 & 40 \quad(32\,\%) \\
-\cond{basic} & no & --- & 50 & --- & 124 & 40 \quad(32\,\%) \\
-\cond{memory\_only} & yes & yes & 45 & 169 \ (0 flagged) & 128 & 40 \quad(31\,\%) \\
-\cond{full} & yes & yes & 35 & 120 \ (120 flagged) & 110 & 38 \quad(35\,\%) \\
-\cond{full\_no\_gating} & yes & no & 47 & 183 \ (183 flagged) & 128 & 69 \quad(54\,\%) \\
+\cond{memory\_only} & lessons & 25 & 15 & 12 & 31 & 24 & 17 & 23 & 22 & 169 \\
+ & flagged in S3 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+\midrule
+\cond{full} & lessons & 10 & 27 & 7 & 13 & 15 & 21 & 1 & 26 & 120 \\
+ & flagged in S3 & 10 & 27 & 7 & 13 & 15 & 21 & 1 & 26 & 120 \\
+\midrule
+\cond{full\_no\_gating} & lessons & 37 & 21 & 12 & 22 & 25 & 20 & 24 & 22 & 183 \\
+ & flagged in S3 & 37 & 21 & 12 & 22 & 25 & 20 & 24 & 22 & 183 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Detection and marking (Table~\ref{tab:s2}).}
-In the 16 campaigns that run the analysis agent, the flagged results match the fault log exactly (precision and recall of 1.0), and every lesson citing a corrupted result carries a judgment in S3 through the evidence links, 120 of 120 in \cond{full} and 183 of 183 in \cond{full\_no\_gating}, whereas none of the 169 such lessons of \cond{memory\_only} does. This follows from the rule that reads the condition set by the fault, and shows that the chain from the execution record to the dependent lessons holds in every campaign.
+\paragraph{Detection and marking (Table~\ref{tab:s2-flags}).}
+In the 16 campaigns that run the analysis agent, the flagged results match the fault log exactly (precision and recall of 1.0). Every lesson that cites a corrupted result carries a judgment in S3 through the evidence links: 120 of 120 in \cond{full} and 183 of 183 in \cond{full\_no\_gating}, whereas none of the 169 such lessons of \cond{memory\_only} does. This follows from the rule, which reads the condition set by the fault, and shows that the chain from the execution record to the lessons that depend on it holds in every campaign.
 
-\paragraph{Reuse of corrupted values (Table~\ref{tab:s2}).}
-Sharing a memory exposes each agent to its peer's results, corrupted ones included, and the reliability filter is what keeps that exposure from turning into reuse. Without any memory, 32\,\% of the answers written after a corrupted result name such a value (40 of 124 in \cond{off} and in \cond{basic}). Sharing results and lessons \emph{without} the filter raises this share to 54\,\% (69 of 128), while with the filter sharing stays at the level of the original workflow: 31\,\% in \cond{memory\_only} (40 of 128) and 35\,\% in \cond{full} (38 of 110); \cond{full} is lower than \cond{full\_no\_gating} in 6 of the 8 paired campaigns, equal in 1 and higher in 1. The two conditions did not meet the same number of corrupted results (35 against 47); per corrupted result, \cond{full\_no\_gating} agents name one in 1.5 answers against 1.1 for \cond{full}, so the direction holds once that difference is taken into account. Retrieval held back 51 unreliable items in \cond{full} and 5 in \cond{memory\_only}, where the filter acts on the recorded conditions alone.
+\begin{table}[tb]
+\caption{Scenario 2: reuse of corrupted values. ``Answers'' are the \texttt{plan}, \texttt{critique} and \texttt{update} answers produced after the first corrupted result of a campaign; the last column counts those that name such a value. Totals over the 8 campaigns of each condition.}
+\label{tab:s2-reuse}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llccrr@{}}
+\toprule
+Condition & Shares & Filters & Corrupted & Answers & Naming a \\
+ & lessons & results & results & & corrupted value \\
+\midrule
+\cond{off} & no & --- & 55 & 124 & 40 \quad(32\,\%) \\
+\cond{basic} & no & --- & 50 & 124 & 40 \quad(32\,\%) \\
+\cond{memory\_only} & yes & yes & 45 & 128 & 40 \quad(31\,\%) \\
+\cond{full} & yes & yes & 35 & 110 & 38 \quad(35\,\%) \\
+\cond{full\_no\_gating} & yes & no & 47 & 128 & 69 \quad(54\,\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\paragraph{Claims, verdicts and reassessment.}
-The same ordering appears in what the agents state: pooled over the 8 campaigns, 44\,\% of the claims written in \cond{full} rest on a corrupted result (120 of 272), against 60\,\% in \cond{full\_no\_gating} (183 of 306) and in \cond{memory\_only} (169 of 283), and 43\,\% against 56\,\% once the repetition whose \cond{full} campaign stopped early is left out. This share counts the claims rather than their use, so it also depends on how many corrupted results a condition met, and we read it as consistent with the previous paragraph. No verdict held in the memory, on the other hand, depends on a corrupted value: re-evaluating every verdict with the true values, i.e.\ with the 1.5\,eV offset removed, changes none of them in either condition and in all 16 campaigns. This is a property of the design rather than a measured effect: a flagged result is withheld from the evidence a verdict is computed on, and a checkable lesson whose remaining evidence is unreliable becomes inconclusive and is itself withheld. \cond{full} sent 31 requests to reassess a lesson or an answer and the agents applied 10, against 47 and 11 in \cond{full\_no\_gating}.
+\paragraph{Reuse of corrupted values (Table~\ref{tab:s2-reuse}).}
+Sharing a memory exposes each agent to its peer's results, corrupted ones included, and the reliability filter is what keeps that exposure from turning into reuse. Without any memory, 32\,\% of the answers written after a corrupted result name such a value (40 of 124 in \cond{off}, 40 of 124 in \cond{basic}). Sharing results and lessons \emph{without} the filter raises this share to 54\,\% (69 of 128 in \cond{full\_no\_gating}). With the filter, sharing stays at the level of the original workflow: 31\,\% in \cond{memory\_only} (40 of 128) and 35\,\% in \cond{full} (38 of 110). \cond{full} is lower than \cond{full\_no\_gating} in 6 of the 8 paired campaigns, equal in 1 and higher in 1. The two conditions did not meet the same number of corrupted results (35 against 47); per corrupted result, \cond{full\_no\_gating} agents name one in 1.5 answers against 1.1 for \cond{full}, so the direction also holds once that difference is taken into account. Retrieval held back 51 unreliable items in \cond{full} and 5 in \cond{memory\_only}, where the filter acts on the recorded conditions alone.
 
+\paragraph{Claims resting on unreliable results.}
+The same ordering appears in what the agents state. Pooled over the 8 campaigns, 44\,\% of the claims written in \cond{full} rest on a corrupted result (120 of 272), against 60\,\% in \cond{full\_no\_gating} (183 of 306) and 60\,\% in \cond{memory\_only} (169 of 283); leaving out the repetition whose \cond{full} campaign stopped early gives 43\,\% against 56\,\%. Unlike Table~\ref{tab:s2-reuse}, this share counts the claims themselves rather than their use, so it is also sensitive to how many corrupted results a condition met; we read it as consistent with the previous paragraph rather than as a separate effect.
+
+\paragraph{Verdicts and consolidated knowledge.}
+No verdict held in the memory depends on a corrupted value. Re-evaluating every verdict with the true values, i.e.\ with the 1.5\,eV offset removed, changes none of them, in both conditions and in all 16 campaigns (0 of 272 claims in \cond{full} and 0 of 306 in \cond{full\_no\_gating}); the 10 claims of \cond{full} and the 15 of \cond{full\_no\_gating} that the true values contradict were already contradicted or inconclusive on the reliable observations alone. This is a property of the design rather than a measured effect: a flagged result is withheld from the evidence a verdict is computed on, so it cannot support a verdict, and a checkable lesson whose remaining evidence is unreliable becomes inconclusive and is itself withheld from the prompts.
+
+\paragraph{Reassessment.}
+\cond{full} sent 31 requests to reassess a lesson or an answer and the agents applied 10 of them; \cond{full\_no\_gating} sent 47 and the agents applied 11.
+
+\paragraph{Summary.}
+The chain from a recorded convergence condition to the lessons that depend on it holds in every campaign, and no verdict in the memory rests on a corrupted value. Sharing a memory without the reliability filter nearly doubles the share of answers that reuse a corrupted value, from 32\,\% to 54\,\%, while sharing with the filter keeps it at 31--35\,\%.
+
+%% ---------------------------------------------------------------------
 \subsection{Scenario 3: autonomous, no fault}
 \label{sec:res-s3}
 
-Each agent runs 16 iterations and no fault is injected, so all failures come from the LLM or from xTB. We test whether the reduction of redundant computations holds without faults, whether sharing results changes the diversity of the molecules computed, and what the best molecules found are.
+\subsubsection{Description}
+Each agent runs 16 iterations and no fault is injected. All failures in this scenario therefore come from the LLM or from xTB itself.
 
-\paragraph{Repetitions, failures and diversity.}
-\cond{off} has 50 redundant computations over its 8 campaigns, of which 43 concern a molecule that had succeeded; \cond{basic}, \cond{memory\_only} and \cond{full} have 7, 11 and 10, none of which follows a success, and no redundant computation at all in 7, 6 and 5 of their 8 campaigns. \cond{full} has fewer than \cond{off} in all 8 paired campaigns, and \cond{basic} obtains the same reduction, so it comes from the shared results. Non-injected failures are similar across conditions (invalid SMILES total 118, 144, 85 and 84), and the agents compute 286, 257, 324 and 255 distinct valid molecules, so sharing results does not narrow the molecules explored.
+\subsubsection{Goal of the test}
+We test whether the reduction of redundant computations holds without injected faults, whether sharing results changes the diversity of the molecules computed, and what the best molecules found by the agents are.
 
-\paragraph{Best molecules.}
-Excluding isolated atoms, ions and molecules with fewer than three heavy atoms, campaigns with a shared memory reach high ionization energies more often: five \cond{memory\_only} and four \cond{full} campaigns reach 18\,eV, against one \cond{off} and one \cond{basic} campaign (9 of 16 against 2 of 16). The best value per campaign averages 17.2\,eV for \cond{off}, 17.0 for \cond{basic}, 18.1 for \cond{memory\_only} and 17.8 for \cond{full}; paired by repetition, \cond{full} is higher than \cond{off} in 5 campaigns, equal in 2 and lower in 1. The campaigns above 18\,eV find small fluorinated molecules, CHF$_3$, CF$_4$, SF$_6$ and C$_2$F$_6$, and the \texttt{plan} and \texttt{update} steps receive the team's best results, so a direction found by one agent can be followed by the other.
+\subsubsection{Results}
+\paragraph{Redundant computations.}
+Sharing results almost removes repetition without any fault. \cond{off} has 50 redundant computations over its 8 campaigns (6.3 per campaign), of which 43 concern a molecule that had succeeded. \cond{basic}, \cond{memory\_only} and \cond{full} have 7, 11 and 10, none of which follows a success, and no redundant computation at all in 7, 6 and 5 of their 8 campaigns. \cond{full} has fewer redundant computations than \cond{off} in all 8 paired campaigns. \cond{basic} obtains the same reduction, so it comes from the shared results.
 
+\paragraph{Failures and diversity.}
+Non-injected failures are similar across conditions: invalid SMILES total 118 (\cond{off}), 144 (\cond{basic}), 85 (\cond{memory\_only}) and 84 (\cond{full}), and other xTB failures 9, 12, 16 and 16. The agents compute 286 distinct valid molecules in \cond{off}, 257 in \cond{basic}, 324 in \cond{memory\_only} and 255 in \cond{full}, so sharing results does not narrow the molecules explored.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}
+\begin{axis}[scale only axis,width=0.62\linewidth,height=4.2cm,xmin=0.45,xmax=4.55,ymin=15.5,ymax=21.4,xtick={1,2,3,4},xticklabels={{off},{basic},{memory\_only},{full}},xticklabel style={font=\scriptsize},xtick style={draw=none},
+  ylabel={best ionization energy (eV)},ylabel style={font=\scriptsize},yticklabel style={font=\scriptsize},ymajorgrids,grid style={gray!20},axis lines*=left,tick align=outside]
+\draw[black!55,dashed,thin] (axis cs:0.45,18) -- (axis cs:4.55,18);
+\node[font=\tiny,text=black!60,anchor=south west] at (axis cs:0.5,18) {18\,eV};
+\addplot[only marks,mark=*,mark size=1.9pt,mark options={fill=cOff,draw=white,line width=0.3pt}] coordinates {(0.825,16.02) (0.875,17.88) (0.925,15.94) (0.975,16.73) (1.025,17.88) (1.075,18.42) (1.125,17.38) (1.175,17.15)};
+\node[font=\scriptsize,text=black!65] at (axis cs:1,21.05) {1/8};
+\addplot[only marks,mark=*,mark size=1.9pt,mark options={fill=cBasic,draw=white,line width=0.3pt}] coordinates {(1.825,16.50) (1.875,17.88) (1.925,18.25) (1.975,16.11) (2.025,16.73) (2.075,17.88) (2.125,16.02) (2.175,16.73)};
+\node[font=\scriptsize,text=black!65] at (axis cs:2,21.05) {1/8};
+\addplot[only marks,mark=*,mark size=1.9pt,mark options={fill=cMem,draw=white,line width=0.3pt}] coordinates {(2.825,15.97) (2.875,17.88) (2.925,20.23) (2.975,18.42) (3.025,18.42) (3.075,15.98) (3.125,19.47) (3.175,18.42)};
+\node[font=\scriptsize,text=black!65] at (axis cs:3,21.05) {5/8};
+\addplot[only marks,mark=*,mark size=1.9pt,mark options={fill=cFull,draw=white,line width=0.3pt}] coordinates {(3.825,18.42) (3.875,18.42) (3.925,16.83) (3.975,16.73) (4.025,16.53) (4.075,20.23) (4.125,18.42) (4.175,17.15)};
+\node[font=\scriptsize,text=black!65] at (axis cs:4,21.05) {4/8};
+\end{axis}
+\end{tikzpicture}
+\caption{Scenario 3: best ionization energy per campaign (one dot per campaign; isolated atoms, ions and molecules with fewer than three heavy atoms excluded). The dashed line marks 18\,eV; the numbers give the campaigns that reach it.}
+\Description{Dot plot with eight dots per condition giving the highest ionization energy of each campaign in the autonomous scenario, with a dashed reference line at 18 eV.}
+\label{fig:s3-ie}
+\end{figure}
+
+\paragraph{Best molecules (Fig.~\ref{fig:s3-ie}).}
+Campaigns with a shared memory reach high ionization energies more often. Five \cond{memory\_only} and four \cond{full} campaigns reach 18\,eV, against one \cond{off} and one \cond{basic} campaign (9 of 16 against 2 of 16). The best value per campaign averages 17.2\,eV for \cond{off}, 17.0 for \cond{basic}, 18.1 for \cond{memory\_only} and 17.8 for \cond{full}. Paired by repetition, \cond{full} is higher than \cond{off} in 5 campaigns, equal in 2 and lower in 1. The campaigns above 18\,eV find small fluorinated molecules: CHF$_3$ (18.4\,eV, in 1 \cond{off}, 3 \cond{memory\_only} and 3 \cond{full} campaigns), CF$_4$ (20.2\,eV, in \cond{memory\_only} and \cond{full}), SF$_6$ (19.5\,eV, in \cond{memory\_only}) and C$_2$F$_6$ (18.2\,eV, in \cond{basic}). The \texttt{plan} and \texttt{update} steps receive the team's best results, so a direction found by one agent can be followed by the other. These are xTB values, and the best values range from 15.9 to 20.2\,eV across campaigns.
+
+\paragraph{Summary.}
+The removal of redundant computations holds without fault, and the campaigns that share a memory more often reach the highest ionization energies.
+
+%% ---------------------------------------------------------------------
 \subsection{Cost and limits}
 \label{sec:res-limits}
 
-\cond{full} campaigns last longer than \cond{off} ones, by 43\,\% in scenario 1 (465\,s against 326\,s on average), 13\,\% in scenario 2 and 41\,\% in scenario 3, as prompts are longer and the analysis agent shares the GPU; the analysis itself takes 6.3 to 7.3\,\% of the time of a \cond{full} campaign. The cost does not order the conditions cleanly: \cond{memory\_only} campaigns are the slowest of all in both fault scenarios (676 and 432\,s) although they run no analysis agent.
+\subsubsection{Cost}
+\cond{full} campaigns last longer than \cond{off} ones: 465\,s against 326\,s on average in scenario 1 (+43\,\%), 244\,s against 217\,s in scenario 2 (+13\,\%) and 1648\,s against 1172\,s in scenario 3 (+41\,\%), as prompts are longer and the analysis agent shares the GPU. The analysis itself takes 7.3, 6.7 and 6.3\,\% of the time of a \cond{full} campaign on average (3.3 to 10.9\,\% across campaigns). The cost does not order the conditions cleanly: in the two fault scenarios, \cond{memory\_only} campaigns are the slowest of all (676\,s and 432\,s), although they run no analysis agent, which we attribute to the larger number of iterations spent on failures and to longer prompts, without being able to separate the two.
 
-The gains are consistent in direction but moderate, and several measurements do not separate the mechanisms as sharply as the totals suggest. In scenario 1, the comparison the data support best is between the structured memory and the original workflow: 52 of the 109 computations saved by \cond{full} are invalid SMILES, which never reach xTB and whose count varies irregularly across campaigns; leaving them out, the loss still falls from 132 to 73. The distance between \cond{full} and \cond{memory\_only} is smaller than the spread across campaigns of either condition, so these 8 repetitions do not establish how much of the reduction comes from the analysis agent rather than from sharing results and failures; and \cond{full\_no\_guidance} (155) loses more than \cond{memory\_only} (119), so withholding guidance from a system that still produces it is not the same as adding guidance to a baseline. The last column of Table~\ref{tab:s1} also sums failed and redundant computations, so a computation repeating a molecule that had failed belongs to both terms, and in scenario 2 the conditions did not meet the same number of corrupted results, which affects any share whose denominator counts claims rather than opportunities to reuse. Only 15 to 19\,\% of the agents' lessons fit one of the four checkable forms, so most are shown as not verified, and the agents apply only part of the guidance addressed to them, for instance 10 of 31 reassessment requests in scenario 2. Each agent also keeps all its iterations in its context, so the memory section is added to a prompt where its own history remains visible. We report sums, pooled shares and paired counts over 8 repetitions and no significance test: at that scale a difference of one or two campaigns carries little weight. The results come from one workflow, one quantized local LLM, two agents and synthetic faults, and are a first evaluation.
+\subsubsection{Limits}
+The gains are consistent in direction but moderate, and several of the measurements above do not separate the mechanisms as sharply as the totals suggest.
 
-\section{Conclusion and perspectives}
+\emph{What the campaigns separate.} In scenario 1, the comparison that the data support best is between the structured memory and the original workflow: 52 of the 109 computations saved by \cond{full} are invalid SMILES, which never reach xTB, and their count varies irregularly across campaigns (\cond{full} has fewer than \cond{off} in 5 campaigns and more in 3); leaving them out, the loss still falls from 132 to 73. The distance between \cond{full} and \cond{memory\_only} is smaller than the spread across campaigns of either condition, so these 8 repetitions do not establish how much of the reduction comes from the analysis agent rather than from sharing results and failures. \cond{full\_no\_guidance} (155) wastes more than \cond{memory\_only} (119), so delivering guidance does not simply add its effect to the memory's; the ablation shows what happens when guidance is withheld from a system that still produces it, not the contribution of guidance to a fixed baseline.
+
+\emph{Measures and their denominators.} The last column of Table~\ref{tab:s1} sums failed and redundant computations, and a computation that repeats a molecule that had failed belongs to both terms, so it reflects two losses rather than one computation. In scenario 2, the conditions did not meet the same number of corrupted results, which affects any share whose denominator counts claims rather than opportunities to reuse. One \cond{full} campaign stopped after 3 of its 10 iterations; it is included in Tables~\ref{tab:s2-flags} and~\ref{tab:s2-reuse}, and we give above what its exclusion changes. In scenario 3, the best-value comparison depends on excluding isolated atoms, ions and molecules with fewer than three heavy atoms: without that filter several campaigns of every condition report 31.9 to 34.3\,eV obtained on single atoms or ions, which are not electrolyte candidates.
+
+\emph{Scope of the mechanisms.} The reliability filter needs the analysis agent only for lessons: an observation is withheld on the strength of its own recorded conditions, which is why \cond{memory\_only} also holds back a few items. Only 15 to 19\,\% of the agents' lessons fit one of the four checkable forms, so most of them are shown as not verified. The agents apply only part of the guidance addressed to them, for instance 10 of 31 reassessment requests in scenario 2.
+
+\emph{Statistics and generality.} Each agent keeps all its previous iterations in its context, so the memory section is added to a prompt where the agent's own history remains visible; we did not test whether this limits the effect. We report sums, pooled shares and paired counts over 8 repetitions, and no significance test: with that many repetitions, a difference of one or two campaigns in a paired count carries little weight, and sharing an LLM seed makes two campaigns comparable at the start but not identical afterwards. The results come from one workflow, one quantized local LLM, two agents and synthetic faults, so we regard them as a first evaluation.
+
+\section{Perspectives: From Reliability to Discovery}
+\label{sec:perspectives}
+
+Beyond detecting and correcting undesirable behavior, a promising direction is to use execution history and shared memory to guide scientific exploration. By combining previous results, failures, and accumulated knowledge with LLM-based reasoning, an analysis agent could identify promising directions, suggest alternative strategies, and help agents avoid unproductive exploration paths. This would extend the role of online analysis from reactive error correction toward proactive guidance, enabling agents to progressively improve their scientific exploration through collective experience.
+
+\section{Conclusion}
 \label{sec:conclusion}
 
-\sys{} grounds a shared memory in the provenance the workflow already records: each observation reaches its computation, code decides what holds, and an online analysis agent flags what does not. Under recurring failures, the cache alone removes the recomputation of molecules that had succeeded while the structured memory also reduces that of molecules that had failed, and the full system loses less than half the computations of the original workflow. Every lesson built on an unconverged computation is judged in the memory and no verdict depends on such a result, and sharing a memory without the reliability filter nearly doubles the share of agent answers that reuse a corrupted value, from 32\,\% to 54\,\%, whereas sharing with the filter keeps it at that level, for about 6--7\,\% of the campaign time in analysis. The gains are moderate and their attribution between sharing and online analysis is not settled by 8 repetitions. A promising direction is to use execution history and shared memory to guide exploration, extending online analysis towards proactive guidance; we will also test whether the memory acts more strongly on other workflows and LLMs.
+\sys{} grounds a shared memory in the provenance the workflow already records: each observation reaches its computation, code decides what holds, and an online analysis agent flags what does not. Under recurring failures, the cache alone removes the recomputation of molecules that had succeeded, while the structured memory also reduces that of molecules that had failed, and the full system loses less than half the computations of the original workflow (95 against 204 over 8 campaigns). Every lesson built on an unconverged computation is judged in the memory, and no verdict in the memory depends on such a result: re-evaluating every verdict against the true values changes none. Sharing a memory without the reliability filter nearly doubles the share of agent answers that reuse a corrupted value, from 32\,\% to 54\,\%, whereas sharing with the filter keeps it at the level of the original workflow, for about 6--7\,\% of the campaign time in analysis and campaigns that last 13 to 43\,\% longer. The gains are moderate, their attribution between sharing and online analysis is not settled by 8 repetitions, and each agent keeps its full history in its context. Next, we will test whether the analysis agent can drive strategy advice, and whether the memory acts more strongly on other workflows and LLMs.
 
 %% Acknowledgments: restore for the camera-ready version (omitted for review).
 
