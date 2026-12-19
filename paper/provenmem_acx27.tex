@@ -366,7 +366,7 @@ The last two are not injected, and are grouped as \emph{non-injected failures} i
 Each agent runs 8 iterations. The scenario reproduces a chemistry in which the solver systematically fails on molecules containing a CF$_3$ group, returning ``SCF not converged''. After 8 iterations in total across both agents (i.e., halfway through the campaign), the failure pattern changes: CF$_3$-containing molecules become successful again, while molecules containing a nitro group start failing instead.
 
 \subsubsection{Goal of the test}
-We test whether sharing the team's previous computational results and failure experiences reduces redundant and unsuccessful computations. We examine the outcome of every computation (successes, injected failures, and non-injected failures), as well as the number of redundant computations. The \cond{basic} condition helps distinguish the effect of result caching from that of structured memory, while \cond{full\_no\_guidance} isolates the contribution of corrective guidance.
+We test whether sharing the team's previous computational results and failure experiences reduces redundant and unsuccessful computations. We count successful and failed computations (injected and non-injected failures), as well as redundant computations. The \cond{basic} condition helps distinguish the effect of result caching from that of structured memory, while \cond{full\_no\_guidance} isolates the contribution of corrective guidance.
 
 \subsubsection{Results}
 
@@ -380,13 +380,14 @@ We test whether sharing the team's previous computational results and failure ex
 \addplot[fill=gray!55,draw=white,line width=0.3pt] coordinates {(1,17) (2,2) (3,11) (4,0) (5,0) (6,19) (7,18) (8,5) (10,21) (11,0) (12,11) (13,4) (14,4) (15,4) (16,7) (17,2) (19,2) (20,1) (21,1) (22,4) (23,6) (24,0) (25,2) (26,6) (28,1) (29,3) (30,13) (31,2) (32,1) (33,0) (34,0) (35,2)};
 \end{axis}
 \end{tikzpicture}
-\caption{Scenario 1: outcome of every computation, one bar per campaign (8 per condition). Failures are split into injected failures (``SCF not converged'') and non-injected failures (invalid SMILES, other xTB failures).}
+\caption{Scenario 1: successful and failed computations, one bar per campaign (8 per condition). Failures are split into injected failures (``SCF not converged'') and non-injected failures (invalid SMILES, other xTB failures).}
 \Description{Stacked bars, one per campaign and eight per condition, giving successful computations, injected failures and non-injected failures in the recurring-failures scenario for the off, basic, memory_only and full conditions.}
 \label{fig:s1-outcomes}
 \end{figure}
 
-\paragraph{Outcome of the computations (Fig.~\ref{fig:s1-outcomes}, Table~\ref{tab:s1}).}
-The structured memory reduces the computations lost to failures and repetitions. Adding failed and redundant computations, \cond{off} wastes 204 computations over its 8 campaigns (25.5 per campaign) and \cond{basic} 203, against 119 for \cond{memory\_only} and 95 for \cond{full} (11.9 per campaign), i.e.\ 53\,\% fewer than \cond{off}. The share of successful computations rises from 60\,\% in \cond{off} (203 of 337) to 73\,\% in \cond{full} (180 of 246); it is 51\,\% for \cond{basic} and 65\,\% for \cond{memory\_only}. The number of successful computations is similar (203 and 180), so the gain comes from avoided waste rather than from additional exploration.
+\paragraph{Successful and failed computations (Fig.~\ref{fig:s1-outcomes}, Table~\ref{tab:s1}).}
+Each bar of Fig.~\ref{fig:s1-outcomes} is one campaign. The bars of \cond{full} are shorter and their failure part is smaller: \cond{full} runs 30.8 computations per campaign against 42.1 for \cond{off}, and 8.3 of them fail against 16.8. Per campaign, \cond{full} has fewer injected failures than \cond{off} in 6 of the 8 paired repetitions (one tie) and fewer than \cond{basic} in 7 of 8.
+Over the 8 campaigns of each condition (Table~\ref{tab:s1}), \cond{full} performs 91 fewer computations than \cond{off} (246 against 337) for a comparable number of successful ones (180 against 203): the gain comes from avoided failures rather than from additional exploration. Injected failures fall from 62 to 44 and non-injected failures from 72 to 22, almost all of them invalid SMILES (72 in \cond{off}, 20 in \cond{full}; the 2 remaining are other xTB failures). \cond{basic} has the most injected failures (80), since the cache stores values and not failures. Adding failed and redundant computations (last column of Table~\ref{tab:s1}), \cond{full} wastes 95 computations against 204 for \cond{off}, 53\,\% fewer.
 
 \begin{figure}[tb]
 \centering
