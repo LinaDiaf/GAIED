@@ -1,7 +1,4 @@
-%%
-%% ProvenMem -- ACX 2027 short paper (4 pages including figures and references).
-%% ACM Proceedings Style, single-column "manuscript" format as required by the call.
-%%
+%% ProvenMem -- ACX 2027
 \documentclass[manuscript,screen]{acmart}
 
 \AtBeginDocument{\providecommand\BibTeX{{Bib\TeX}}}
@@ -16,6 +13,17 @@
 \definecolor{cMem}{HTML}{1B9E8F}
 \definecolor{cFull}{HTML}{257DE0}
 \usetikzlibrary{arrows.meta,positioning,fit,calc}
+
+%% Draft appendix of candidate listings for the co-authors (after the references).
+%% Set to \showdraftfalse to hide it before submission.
+\newif\ifshowdraft
+\showdrafttrue
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,columns=fullflexible,keepspaces=true,
+  frame=single,framesep=4pt,xleftmargin=6pt,xrightmargin=6pt,aboveskip=6pt,belowskip=6pt}
+\newcommand{\draftnote}[1]{\par\noindent\emph{Placement and recommendation:} #1\par\smallskip}
 
 %% Name of the method in one place: change it here only.
 \newcommand{\sys}{ProvenMem}
@@ -105,7 +113,7 @@ For scientific claims, the execution record helps establish whether an observati
 \section{Contributions}
 \label{sec:contribution}
 
-In this section, we present \sys{}, a shared memory for agentic scientific campaigns, to let agents reuse each other's computations and to keep them from reusing lessons drawn from unreliable results. We first recall the provenance infrastructure it builds on (Sec.~\ref{sec:background}), then present its general design (Sec.~\ref{sec:architecture}) and its implementation (Sec.~\ref{sec:implementation}). The design is independent of the scientific domain; the evaluation in Sec.~\ref{sec:results} instantiates it on an agentic electrolyte design workflow.
+In this section, we present \sys{}, a shared memory for agentic scientific campaigns, to let agents reuse each other's computations and to keep them from reusing lessons drawn from unreliable results. We first recall the provenance infrastructure it builds on (Sec.~\ref{sec:background}), then present its general design (Sec.~\ref{sec:architecture}) and its implementation (Sec.~\ref{sec:implementation}). The evaluation in Sec.~\ref{sec:results} instantiates it on an agentic electrolyte design workflow.
 
 %% ---------------------------------------------------------------------
 
@@ -536,5 +544,212 @@ The limits above point to direct improvements. Since a correction, which comes w
 
 \bibliographystyle{ACM-Reference-Format}
 \bibliography{sample-base,pgmem-extra}
+
+%% =====================================================================
+%% DRAFT APPENDIX -- for internal review only, not for submission.
+%% Turn off with \showdraftfalse in the preamble, or delete this block.
+%% =====================================================================
+\ifshowdraft
+\clearpage
+\appendix
+\raggedbottom
+\section{Candidate listings (for internal review)}
+\label{app:candidates}
+
+\textbf{Draft material for the co-authors, not intended for submission.} This appendix collects prompts and pseudocode taken from branch \texttt{feature/pgmem-v4} that could be added to the paper. Each item states where it would go and a recommendation (\emph{recommended}, \emph{optional} or \emph{not recommended}). Prompts are shown with the chemistry words that the domain adapter substitutes into the templates (\texttt{pgmem/llm.py}). Pseudocode is simplified from the code. Turn the appendix off with \verb|\showdraftfalse| in the preamble.
+
+%% ---------------------------------------------------------------------
+\subsection{Prompt: mapping a lesson to a checkable claim}
+\draftnote{\sloppy Sec.~\ref{sec:analysis}, \emph{Judge}. It shows concretely the only step where the LLM intervenes in verification: the four checkable forms, and \texttt{none} when a lesson cannot be checked. \emph{Recommended}.}
+\begin{lstlisting}
+You turn one scientific statement about the ionization energy of molecules into a
+structured claim that can be checked against measured values (in eV). A subject is
+either one molecule, written in SMILES, or the group of molecules that have a
+functional group, written "feature:<name>" with a name from: <functional group names>.
+Use exactly one of these forms, or "none" if the statement cannot be checked this way:
+{"form": "value", "entity": "<SMILES>", "value": <number>}
+        one molecule's value is about this
+{"form": "bound", "entity": "<subject>", "relation": "above|below", "value": <number>}
+        the value of a molecule, or the mean value of a group, is above/below a number
+{"form": "comparison", "a": "<subject>", "relation": "higher|lower", "b": "<subject>"}
+        a's value (or mean value) is higher/lower than b's
+{"form": "feature_effect", "feature": "<name>", "direction": "increases|decreases"}
+        molecules with this functional group have higher/lower values than those without it
+{"form": "none"}
+Write each molecule exactly as in the statement or in the list of measured molecules.
+Answer with the JSON only.
+\end{lstlisting}
+
+%% ---------------------------------------------------------------------
+\subsection{Algorithm: processing a new observation}
+\draftnote{\sloppy Sec.~\ref{sec:analysis}, \emph{Monitor}. It summarizes the mechanism evaluated in scenario~2: flagging, withdrawal from the evidence, re-evaluation of the affected lessons and reassessment guidance (\texttt{analyzer.\_on\_value} and \texttt{\_flag}). \emph{Recommended}.}
+\begin{algorithm}[H]
+\caption{Analysis of a new successful observation $o$ (simplified).}
+\begin{algorithmic}[1]
+\State $I \gets$ data-quality issues of $o$ \Comment{e.g.\ missing value, unconverged optimization}
+\If{$I \neq \emptyset$} \State \Call{Flag}{$o$, unreliable result}; \Return \EndIf
+\State $z \gets$ modified $z$-score of $o$ against the last 200 reliable values
+\If{at least 8 values and $|z| > 3.5$} \State \Call{Flag}{$o$, anomalous value}; \Return \EndIf
+\State admit $o$ as the reliable value of its molecule (first reliable value only)
+\State re-evaluate the lessons about this molecule or its functional groups
+\Statex
+\Procedure{Flag}{$o$, reason}
+\State $D \gets$ entries that depend on $o$, following memory edges up to depth 3
+\State write a diagnosis judgment about $o$ in S3 (once)
+\If{$o$ was admitted} withdraw it and re-evaluate the affected lessons \EndIf
+\ForAll{author $a$ of a lesson in $D$} \Comment{once per author and observation}
+\State write S5 guidance to $a$: reassess the statements that rest on $o$
+\EndFor
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+\noindent In addition, each LLM call recorded by Flowcept is searched for the SMILES of flagged observations; a match triggers the same reassessment guidance to the agent that made the call (\texttt{analyzer.\_consumed}).
+
+%% ---------------------------------------------------------------------
+\subsection{Algorithm: verdict of a checkable lesson}
+\draftnote{\sloppy Sec.~\ref{sec:analysis}, \emph{Judge}. It makes explicit the deterministic part of the verdict, including the thresholds and the case where only unreliable results exist (\texttt{verification.check}). \emph{Recommended}.}
+\begin{algorithm}[H]
+\caption{Verdict of a claim against the reliable observations (simplified).}
+\begin{algorithmic}[1]
+\State $V \gets$ reliable values (unreliable observations are never included)
+\If{a molecule of the claim has no value in $V$}
+\State \Return \emph{inconclusive} (``no result yet'' or ``only unreliable results'')
+\EndIf
+\If{form = value} \Return \emph{supported} if $|v - \text{stated}| \le 0.05$\,eV, else \emph{contradicted}
+\ElsIf{form = bound} \Return \emph{supported} if $v$ is above/below the stated number, else \emph{contradicted}
+\ElsIf{form = comparison}
+\If{$|v_a - v_b| \le 0.01$\,eV} \Return \emph{inconclusive} (equal within the margin) \EndIf
+\State \Return \emph{supported} if the order matches the statement, else \emph{contradicted}
+\ElsIf{form = feature\_effect} \Comment{also for bounds and comparisons over groups}
+\State $G_1, G_0 \gets$ values of molecules with / without the functional group
+\If{$\min(|G_1|, |G_0|) < 2$} \Return \emph{inconclusive} \EndIf
+\State $t \gets$ Welch $t$ statistic of $G_1$ vs.\ $G_0$
+\If{$|t| < t_{\text{crit}}(df)$ (two-sided, 5\,\%)} \Return \emph{inconclusive} (no clear difference) \EndIf
+\State \Return \emph{supported} if the sign of $\bar G_1 - \bar G_0$ matches the stated direction, else \emph{contradicted}
+\Else\ \Return \emph{inconclusive} (not checkable)
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+%% ---------------------------------------------------------------------
+\subsection{Prompt: lessons written by the scientific agents}
+\draftnote{\sloppy Sec.~\ref{sec:integration}. It is the instruction appended to the \texttt{conclude} prompt of the GAIED agents, which produces the S2 lessons (\texttt{agent\_client.KNOWLEDGE\_INSTRUCTION}). \emph{Recommended}.}
+\begin{lstlisting}
+After your conclusions, add a section that starts with the line KNOWLEDGE and contains
+ONLY a JSON list. One item per scientific statement you can make from the results
+(at most 5):
+{"statement": "...", "epistemic_status": "observation|hypothesis|explanation",
+ "scope": "where it applies", "supporting": ["SMILES", ...],
+ "uncertainty": "what is uncertain"}
+"supporting" lists the molecules whose results support the statement (only molecules
+from the results). "observation": what the measured values directly show;
+"hypothesis": a conjecture to be tested; "explanation": a proposed reason for results
+already seen.
+\end{lstlisting}
+
+%% ---------------------------------------------------------------------
+\subsection{Algorithm: reuse a result or take the lock}
+\draftnote{\sloppy Sec.~\ref{sec:integration}. It details the sentence on \texttt{SET NX} and the 600\,s expiry (\texttt{agent\_client.claim\_or\_wait}). Useful to explain the reduction of redundant computations in scenario~1, but the text already states the idea. \emph{Optional}.}
+\begin{algorithm}[H]
+\caption{Before an xTB computation of molecule $x$ under conditions $c$ (simplified).}
+\begin{algorithmic}[1]
+\If{a result for $(x, c)$ exists in S1} \Return it \EndIf
+\Loop
+\If{already waited} \State sleep 1\,s
+\If{a result for $(x, c)$ has arrived} \Return it \EndIf
+\If{a failure for $(x, c)$ appeared since the start} \State raise ``computed by another call'' \EndIf
+\EndIf
+\If{\texttt{SET lock:}$(x,c)$ \textit{agent|token} \texttt{NX EX 600}} \Comment{lock acquired}
+\If{a result for $(x, c)$ now exists} release the lock; \Return it \EndIf
+\State \Return \textit{token} \Comment{the caller computes, then releases the lock}
+\EndIf
+\EndLoop
+\end{algorithmic}
+\end{algorithm}
+\noindent The lock is released by a Lua script that deletes it only if it still holds the caller's token.
+
+%% ---------------------------------------------------------------------
+\subsection{Reliability filter applied at retrieval}
+\draftnote{\sloppy Sec.~\ref{sec:memory-use} or Sec.~\ref{sec:retrieval} (\texttt{retrieval.reliable}). Short, but scenario~2 does not test it, since agents reused mainly their own unreliable results. \emph{Optional}.}
+\begin{algorithm}[H]
+\caption{Entries kept after ranking (simplified).}
+\begin{algorithmic}[1]
+\State \textbf{observation}: kept if it is a failure, or if it has no data-quality issue and no flag in S3
+\State \textbf{lesson}: kept if it has no verdict yet, is \emph{supported}, or is not checkable
+\State \textbf{fact or procedure}: kept if it is still active (not retracted)
+\end{algorithmic}
+\end{algorithm}
+
+%% ---------------------------------------------------------------------
+\subsection{Domain adapter interface}
+\draftnote{\sloppy Sec.~\ref{sec:service}, last sentence. It would support the claim that the design is independent of the scientific domain (\texttt{pgmem/domain.py}, \texttt{domains/chemistry.py}). \emph{Optional}.}
+\begin{lstlisting}
+class Domain:                                  # chemistry instance
+    workflow          = "molecular design workflow"
+    entity / entities = "molecule" / "molecules"
+    notation          = "SMILES"
+    feature           = "functional group"
+    quantity, unit    = "ionization_energy", "eV"
+    value_tolerance   = 0.05                   # eV, form "value"
+    comparison_margin = 0.01                   # eV, form "comparison"
+    computation       = "compute_ionization_energy"
+    invalid_class     = "invalid_smiles"
+    default_goal      = "find molecules with high ionization energy"
+
+    canonical(e)                 # canonical SMILES (RDKit)
+    valid(e)                     # can RDKit read it?
+    entities_in(text)            # SMILES mentioned in a text
+    features(e)                  # functional groups of a molecule
+    data_quality_issues(value, conditions)
+        # "missing or non-finite value";
+        # "geometry optimization did not converge (n steps)"
+    failure_class(error)         # invalid_smiles, embedding_failure,
+                                 # scf_not_converged, timeout, other
+    confirm_cause(class, e)      # e.g. "RDKit cannot read this SMILES"
+\end{lstlisting}
+
+%% ---------------------------------------------------------------------
+\subsection{Prompt: drafting an avoidance procedure}
+\draftnote{\sloppy Sec.~\ref{sec:analysis}, \emph{Consolidate}, which mentions that an LLM drafts the procedure (\texttt{llm.DRAFT\_PROCEDURE}). \emph{Optional}.}
+\begin{lstlisting}
+From several failed computations of a molecular design workflow that show the same
+pattern, write one reusable procedure for future agents. The agents only choose which
+molecules to compute (they cannot change the computation method or its settings), so
+the actions are about the molecules to propose or avoid. Be specific; state its limits.
+Answer with ONLY a JSON object: {"text": "...", "trigger": "...", "actions": "...",
+"expected_outcome": "...", "limitations": "..."}
+\end{lstlisting}
+
+%% ---------------------------------------------------------------------
+\subsection{Prompts not described in the paper}
+\draftnote{\sloppy \emph{Not recommended}: these functions exist in the code but are neither described nor evaluated in the paper. Adding them would require new text and results.}
+\paragraph{Explaining failures} (\texttt{llm.EXPLAIN\_FAILURES}).
+\begin{lstlisting}
+You analyze failed computations of a molecular design workflow. Given molecules whose
+computation failed with the same error class (and the functional group they share, if
+any), propose a candidate explanation of why they fail and one short piece of advice
+for the agents. The agents only choose which molecules to compute: they cannot change
+the computation method or its settings, so the advice is about the molecules to
+propose or avoid. You only propose; nothing you say is taken as a confirmed cause.
+Answer with ONLY a JSON object: {"explanation": "...", "advice": "..."}
+\end{lstlisting}
+\paragraph{Goal drift} (\texttt{llm.GOAL\_CHECK}).
+\begin{lstlisting}
+You check whether an agent of a scientific team still pursues the campaign goal given
+below. Read the agent's plan and conclusions of one iteration. The agent drifts when
+its own words show that it now pursues something else: the opposite direction,
+another target, a constraint of the goal ignored, a side question made its aim.
+A prediction that turns out wrong, a failed attempt, an exploration step or a
+hypothesis test that still serves the goal is not a drift. Nor is reporting failed or
+missing results, doubting or checking the results or the computational method, or
+concluding that nothing can be concluded yet: a drift is a different aim for what the
+agent will do next, stated in its own words. An observation about the agent's results
+may be given: it is not a drift by itself.
+If it drifts, copy the one sentence of the agent's text that shows it, exactly as
+written.
+Answer with ONLY a JSON object: {"aligned": true|false,
+"quote": "<the sentence, if not aligned>", "reason": "..."}
+\end{lstlisting}
+\fi
 
 \end{document}
